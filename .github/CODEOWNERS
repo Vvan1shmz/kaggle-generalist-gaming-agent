@@ -1,0 +1,5 @@
+# Play logic is the only thing the owner gatekeeps by hand.
+/docs/play-loop-design.md   @Vvan1shmz
+/CLAUDE.md                  @Vvan1shmz
+/.claude/                   @Vvan1shmz
+/tests/test_play_loop_contract.py @Vvan1shmz

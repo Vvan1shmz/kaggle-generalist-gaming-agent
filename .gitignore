@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+.env.*
+*.parquet
+kaggle.json
+access_token
+.kaggle/
+runs/
+out/
