@@ -21,19 +21,19 @@ class AgentStubTest(unittest.TestCase):
     def test_step_returns_legal_action(self):
         agent = Agent()
         action = agent.step(make_obs(0.0), TOOLS)
-        self.assertIn(action["tool"], TOOLS)
+        self.assertIn(action.tool, TOOLS)
 
     def test_step_never_raises_on_garbage(self):
         agent = Agent()
         for bad in (None, 42, object(), {"elapsed_s": "x"}):
             action = agent.step(bad, TOOLS)
-            self.assertEqual(action, {"tool": "skip"})
+            self.assertEqual((action.tool, action.params), ("skip", {}))
 
     def test_skips_while_sequence_running(self):
         agent = Agent()
         agent.step(make_obs(0.0), TOOLS)
         action = agent.step(make_obs(0.2, program_left=0.8, last_action={"tool": "sequence"}), TOOLS)
-        self.assertEqual(action, {"tool": "skip"})
+        self.assertEqual((action.tool, action.params), ("skip", {}))
 
     def test_new_game_detected_when_elapsed_drops(self):
         agent = Agent()
@@ -54,7 +54,7 @@ class AgentStubTest(unittest.TestCase):
         agent.step(make_obs(10.0), TOOLS)
         agent.loop.memory.game.menu_exit_action = {"tool": "press_key", "key": "Space"}
         action = agent.step(make_obs(10.2, last_action={"tool": "skip", "dropped": "relaunch"}), TOOLS)
-        self.assertEqual(action, {"tool": "press_key", "key": "Space"})
+        self.assertEqual((action.tool, action.params), ("press_key", {"key": "Space"}))
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from .launch import LaunchPlan, parse_launch_candidates
 from .memory import Memory
 from .modes import Mode, ModeSignals, decide_mode
 from .perception import FRAME_CHANGE_THRESHOLD, MENU_EXIT_DIFF, frame_difference
+from .protocol_adapter import normalize_tools, viewport_from
 from .review import ReviewLedger
 
 DEFAULT_WIDTH = 1600
@@ -39,10 +40,45 @@ MAX_STUCK_ROUNDS_REPORTED = 3
 MAX_STUCK_REVIEW_ERRORS = 10
 
 
+RELOAD_CODES = ("reload", "relaunch")
+
+
 def _get(obj: Any, name: str, default: Any = None) -> Any:
     if isinstance(obj, Mapping):
         return obj.get(name, default)
     return getattr(obj, name, default)
+
+
+def _remaining_s(info: Any) -> float | None:
+    """info["remaining_s"] as a float, None when absent (no budget) or not a number."""
+    value = _get(info, "remaining_s")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number else None
+
+
+def _dropped_requests_reload(dropped: Any) -> bool:
+    """Official form: a list of {"tool", "code", "reason"}; only code reload/relaunch counts (input_failed does not).
+
+    The legacy form (a plain string, or a list of strings) is matched by substring as before.
+    """
+    if not dropped:
+        return False
+    if isinstance(dropped, str):
+        return any(code in dropped for code in RELOAD_CODES)
+    if isinstance(dropped, (list, tuple)):
+        for entry in dropped:
+            if isinstance(entry, str):
+                if any(code in entry for code in RELOAD_CODES):
+                    return True
+            elif _get(entry, "code") in RELOAD_CODES:
+                return True
+        return False
+    return _get(dropped, "code") in RELOAD_CODES
 
 
 @dataclass
@@ -85,6 +121,7 @@ class PlayLoop:
         self._stalled_s = 0.0
         self._explored_s = 0.0
         self.tick_count = 0
+        self.game_count = 0
         self._in_menu = True
         self._launch_plan: LaunchPlan | None = None
         self._pending_launch: Action | None = None
@@ -116,8 +153,14 @@ class PlayLoop:
 
     def is_reload(self, obs: Any) -> bool:
         last_action = _get(obs, "last_action")
-        dropped = str(_get(last_action, "dropped", "") or "") if last_action else ""
-        return "reload" in dropped or "relaunch" in dropped
+        if not last_action:
+            return False
+        return _dropped_requests_reload(_get(last_action, "dropped"))
+
+    def was_refused(self, obs: Any) -> bool:
+        """The harness refused the previous action (last_action["ok"] is False): it never ran, so nothing is judged."""
+        last_action = _get(obs, "last_action")
+        return bool(last_action) and _get(last_action, "ok") is False
 
     # Stage 1
     def read_goal(self, info: Mapping[str, Any]) -> GoalCard:
@@ -237,18 +280,28 @@ class PlayLoop:
         self._ladder_round = 0
         self._wanted = None
 
-    def _observe_attempts(self, perception: Perception, info: Mapping[str, Any]) -> None:
-        """Judge the explore probe / stuck attempt committed on the previous tick against this tick's frame difference."""
+    def _observe_attempts(self, perception: Perception, info: Mapping[str, Any], refused: bool = False) -> None:
+        """Judge the explore probe / stuck attempt committed on the previous tick against this tick's frame difference.
+
+        A refused previous action never ran: it is discarded (not judged, nothing recorded about the key).
+        """
         if self._in_menu:
             return
         if self._explore_plan is not None:
-            result = self._explore_plan.observe(perception.difference)
-            if result is not None:
-                self._record_probe_result(result)
+            if refused:
+                self._explore_plan.discard_pending()
+            else:
+                result = self._explore_plan.observe(perception.difference)
+                if result is not None:
+                    self._record_probe_result(result)
         ladder = self._ladder
         if ladder is None:
             return
-        outcome = ladder.observe(perception.difference)
+        if refused:
+            ladder.discard_pending()
+            outcome = None
+        else:
+            outcome = ladder.observe(perception.difference)
         if outcome is not None and outcome[1]:
             self._record_good(outcome[0].label)
             self._ladder = None
@@ -335,16 +388,23 @@ class PlayLoop:
         elif self._launch_plan is not None:
             self._launch_plan.advance()
 
-    def _update_menu_state(self, perception: Perception) -> None:
+    def _update_menu_state(self, perception: Perception, refused: bool = False) -> None:
         """The previous tick's launch action shows up in this tick's frame (one-tick latency).
 
         Leaving the menu is sustained: the first effective change (difference >= MENU_EXIT_DIFF) is attributed to the
         launch action pending from the tick before and starts a confirmation; the menu is only left once
         MENU_EXIT_CONFIRM_TICKS consecutive ticks were effective. A tick without effective change cancels the
         confirmation and counts as a failed attempt. While confirming, choose_action returns skip.
+
+        A launch attempt the harness refused never ran: it is not judged. A refused candidate moves on to the next one
+        (so it is not repeated forever); a refused replay is simply tried again.
         """
         pending, was_replay = self._pending_launch, self._pending_is_replay
         self._pending_launch = None
+        if refused and pending is not None:
+            if not was_replay and self._launch_plan is not None and self._in_menu and self._confirm_action is None:
+                self._launch_plan.advance()
+            pending = None
         if not self._in_menu:
             return
         effective = perception.difference >= MENU_EXIT_DIFF
@@ -378,16 +438,23 @@ class PlayLoop:
         if self.review.micro_review_due(elapsed_s, stuck):
             self.review.mark_micro_review(elapsed_s)
 
-    def tick(self, obs: Any, tools: Mapping[str, Any] | None = None) -> Action:
+    def tick(self, obs: Any, tools: Any = None) -> Action:
+        """One decision as a flat action dict. `tools` is None, a name -> schema mapping or a list of ToolSpec-like."""
         if _get(obs, "image") is None:
             return dict(SKIP)
         elapsed = float(_get(obs, "elapsed_s", 0.0) or 0.0)
         info = _get(obs, "info", {}) or {}
-        width = int(_get(info, "width", DEFAULT_WIDTH) or DEFAULT_WIDTH)
-        height = int(_get(info, "height", DEFAULT_HEIGHT) or DEFAULT_HEIGHT)
+        remaining = _remaining_s(info)
+        if remaining is not None and remaining <= 0.0:
+            return dict(SKIP)
+        schemas = None if tools is None else normalize_tools(tools)
+        width, height = viewport_from(info, schemas, DEFAULT_WIDTH, DEFAULT_HEIGHT)
         self._width, self._height = width, height
+        info = {**info, "width": width, "height": height} if isinstance(info, Mapping) else {}
+        refused = self.was_refused(obs)
 
         if self.is_new_game(obs):
+            self.game_count += 1
             self.memory.on_new_game()
             self._probes = parse_control_probe_items(info)
             self._explore_judged.clear()
@@ -407,9 +474,9 @@ class PlayLoop:
         if perception.returned_to_menu and not self._in_menu:
             self.memory.on_death_or_reload()
             self._enter_menu()
-        self._update_menu_state(perception)
+        self._update_menu_state(perception, refused)
         perception.in_menu = self._in_menu
-        self._observe_attempts(perception, info)
+        self._observe_attempts(perception, info, refused)
         tick_s = 0.0 if self._last_elapsed is None else max(0.0, elapsed - self._last_elapsed)
         if self._in_menu or perception.frame_changed:
             self._stalled_s = 0.0
@@ -423,7 +490,7 @@ class PlayLoop:
             self._ladder = None
             self._ladder_round = 0
         action = self.choose_action(self.mode, obs, perception)
-        action = validate_action(action, tools, width, height)
+        action = validate_action(action, schemas, width, height)
         self._commit_wanted(action)
         if self.mode == Mode.START_MENU and action.get("tool") != "skip":
             self._pending_launch = dict(action)

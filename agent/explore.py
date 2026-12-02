@@ -257,6 +257,12 @@ class ExplorePlan:
         if following is not None and following.kind == BEAT:
             self._index += 1
 
+    def discard_pending(self) -> None:
+        """The harness refused the step committed on the previous tick: it is neither judged nor retried."""
+        step, self._pending = self._pending, None
+        if step is not None and step.probe is not None:
+            self.dropped.append(step.probe.label)
+
     def observe(self, difference: float) -> ProbeResult | None:
         step, self._pending = self._pending, None
         if step is None:
@@ -335,6 +341,14 @@ class StuckLadder:
     def drop(self) -> None:
         if self._index < len(self.attempts):
             self._index += 1
+
+    def discard_pending(self) -> None:
+        """The harness refused the attempt committed on the previous tick: not judged, not counted as tried."""
+        probe, self._pending = self._pending, None
+        if probe is not None and probe.label in self.tried:
+            self.tried.reverse()
+            self.tried.remove(probe.label)
+            self.tried.reverse()
 
     def observe(self, difference: float) -> tuple[Probe, bool] | None:
         """(attempt, worked) for the attempt committed on the previous tick, or None when nothing was pending."""

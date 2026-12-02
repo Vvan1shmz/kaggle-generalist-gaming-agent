@@ -24,8 +24,11 @@ The human reviews the final diff and the ALL GREEN proof instead of checking eve
 CLAUDE.md                 # stop rules (6 conditions), red lines, escalation protocol, short project context
 docs/play-loop-design.md  # approved play-loop design: the gate for builder work
 agent/                    # pure play-loop logic: modes, actions, launch (menu exit), explore (control probes + stuck ladder), perception (frame diff), memory tiers, review, PlayLoop
-submission/agent.py       # Kaggle entry point (Agent.step); stub today, always legal (skip)
-tests/                    # unit tests + design-contract tests
+agent/protocol_adapter.py # pure boundary adapter: tools list -> schemas, flat action dict -> (tool, params, legal) for the official Action
+agent/official_action.py  # local Action dataclass, used only when the kit (gga) cannot be imported (unit tests)
+submission/agent.py       # Kaggle entry point (Agent.step returns the official gga Action; never raises)
+submission/step_log.py    # optional per-step JSONL log (GGA_STEP_LOG=<file>), the only I/O, off by default
+tests/                    # unit tests + design-contract tests; kit_mocks.py mirrors the kit's Observation/ToolSpec/tools
 scripts/check.sh          # the single aggregate check
 scripts/smoke_4games.sh   # placeholder for the 4-game smoke (xvfb), exits non-zero until implemented
 Makefile                  # make check
@@ -74,7 +77,21 @@ reports it as `SKIPPED`, never as a pass. Enable with `GGA_SMOKE=1 make check` o
 - Sequence/skip rule in `agent/actions.py`: skip while `program_left_s > 0.25` unless emergency; schema check and viewport clamp.
 - Three memory tiers in `agent/memory.py`: step (5 ticks), game rules (survive death/reload, cleared on new game), meta priors per genre.
 - Single-variable review ledger in `agent/review.py`.
-- `Agent.step()` never raises; any exception returns `skip`.
+- `Agent.step()` never raises; any exception returns `Action("skip", {}, {})`.
+
+Boundary with the kit (official interface, agent API 1.3): inside `agent/` an action is a flat dict
+(`{"tool": "press_key", "key": "Space"}`); `submission/agent.py` converts it once with `agent/protocol_adapter.py` into
+`gga.protocol.Action(tool, params, meta)` (`press_key` params `{"key", "hold_ms"?}`, `click` params `{"x", "y", "button"?}`,
+`skip` params `{}`; meta `{"mode", "legal"}`). `tools` is a list of `ToolSpec`, normalised to name -> JSON schema; every action is
+clamped/validated against the live schema and replaced by `skip` if it stays illegal. Observation fields are read through
+`_get`, so dataclasses, namespaces and dicts all work: `info["remaining_s"] <= 0` ends the episode (skip, not a new game),
+`last_action.dropped` entries are judged by `code` (`reload`/`relaunch` re-enter the menu, `input_failed`/`release_failed` do not),
+and `last_action.ok == False` means the previous action was refused, so that probe/attempt is neither judged nor attributed.
+Without the kit installed a local `Action` dataclass stands in (`agent/official_action.py`).
+
+Step log (local runs): `GGA_STEP_LOG=/path/steps.jsonl` (read once when the Agent is built; or `Agent(step_log_path=...)`)
+appends one JSON line per step: `game_id` (if the info has one), `step` (per game, 0-based), `global_step`, `elapsed_s`,
+`action` (`tool`, `params`), `legal`, `mode`, `last_ok`. Never image bytes; any I/O failure silently disables it.
 
 EXPLORE and STUCK have real generic logic in `agent/explore.py` (no game knowledge): EXPLORE short-presses the control keys
 named in `controls`/`description` (arrows, WASD, Space, Enter, centre click) between empty control beats for about 2.4 s and
@@ -85,8 +102,13 @@ locating and goal extraction are still stubs that return `skip`: structure first
 
 ## Next steps (not done)
 
-- Adapter from the plain-dict `Action` to the official `Action` type of the competition kit.
-- START_MENU launch/replay is done with tolerant frame differencing (`agent/perception.py`, optional Pillow, byte-compare fallback) and a sustained 2-tick menu exit, so animated menus are not mistaken for game start. Explore probing and stuck recovery are done (`agent/explore.py`). Next gaps: SCORE-mode policy, player locating, goal-card extraction (heuristics first, VLM later), then the real smoke.
+- Adapter to the official kit is done (official `Action`, `ToolSpec` list handling, step log via `GGA_STEP_LOG`). Remaining gaps:
+  the real 4-game smoke script (`scripts/smoke_4games.sh`, needs the kit and xvfb), the goal-card extraction, the SCORE-mode policy
+  and player locating (heuristics first, VLM later), and a SCORE reward/stop policy.
+- Pillow availability: the kit's wheels do not include Pillow and it is not guaranteed on the Kaggle image. Frame differencing
+  (`agent/perception.py`) uses it when present and otherwise compares JPEG bytes (identical -> 0.0, different -> 1.0), which is
+  coarser for noisy video; decide whether to vendor a Pillow wheel or write a pure-Python JPEG decoder/comparison.
+- START_MENU launch/replay is done with tolerant frame differencing and a sustained 2-tick menu exit, so animated menus are not mistaken for game start. Explore probing and stuck recovery are done (`agent/explore.py`).
 - Real 4-game smoke, then Kaggle packaging, both infra black box.
 
 ## Models and secrets

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from .protocol_adapter import normalize_tools
+
 MOUSE_TOOLS = ("click", "move", "drag", "scroll")
 KEYBOARD_TOOLS = ("press_key", "hold_keys", "key_down", "key_up")
 PACING_TOOLS = ("wait", "sequence", "skip")
@@ -11,7 +13,8 @@ ALL_TOOLS = MOUSE_TOOLS + KEYBOARD_TOOLS + PACING_TOOLS
 
 PROGRAM_COMMIT_THRESHOLD_S = 0.25
 
-# A plain dict stands in for the official Action type until the adapter lands (see README, "Next steps").
+# The flat dict is the internal action form ({"tool": "press_key", "key": "Space"}); it is converted once, at the
+# boundary, into the official gga Action(tool, params, meta) by agent/protocol_adapter.py (see submission/agent.py).
 Action = dict[str, Any]
 
 SKIP: Action = {"tool": "skip"}
@@ -43,9 +46,14 @@ def clamp_to_viewport(action: Action, width: int, height: int) -> Action:
     return out
 
 
-def validate_action(action: Any, tools: Mapping[str, Any] | None, width: int, height: int) -> Action:
-    """Return a safe action: unknown tool, bad shape, or tool missing from the live schema all fall back to skip."""
+def validate_action(action: Any, tools: Any, width: int, height: int) -> Action:
+    """Return a safe action: unknown tool, bad shape, or tool missing from the live schema all fall back to skip.
+
+    `tools` is the live tool list: None (no restriction), a mapping name -> schema, or a list of ToolSpec-like objects.
+    """
     try:
+        if tools is not None and not isinstance(tools, Mapping):
+            tools = normalize_tools(tools)
         if not isinstance(action, dict):
             return dict(SKIP)
         tool = action.get("tool")
