@@ -40,7 +40,8 @@ class MenuToExploreTest(unittest.TestCase):
     def test_frame_change_after_launch_moves_to_explore_and_records_action(self):
         loop = PlayLoop()
         loop.tick(obs(0.0, b"menu"))
-        action = loop.tick(obs(0.2, b"game", last_action=SPACE))
+        loop.tick(obs(0.2, b"game", last_action=SPACE))
+        action = loop.tick(obs(0.4, b"game2", last_action=SKIP))
         self.assertEqual(loop.mode, Mode.EXPLORE)
         self.assertEqual(loop.memory.game.menu_exit_action, SPACE)
         self.assertIn("Space", loop.memory.game.good_keys)
@@ -51,6 +52,7 @@ class MenuToExploreTest(unittest.TestCase):
         loop.tick(obs(0.0, b"menu"))
         loop.tick(obs(0.2, b"menu", last_action=SPACE))
         loop.tick(obs(0.4, b"game", last_action=ENTER))
+        loop.tick(obs(0.6, b"game2", last_action=SKIP))
         self.assertEqual(loop.memory.game.menu_exit_action, ENTER)
         self.assertEqual(loop.mode, Mode.EXPLORE)
 
@@ -58,6 +60,7 @@ class MenuToExploreTest(unittest.TestCase):
         loop = PlayLoop()
         first = loop.tick(obs(0.0, b"menu", controls="Click Play", width=800, height=450))
         loop.tick(obs(0.2, b"game", controls="Click Play", width=800, height=450, last_action=first))
+        loop.tick(obs(0.4, b"game2", controls="Click Play", width=800, height=450, last_action=SKIP))
         self.assertEqual(loop.memory.game.menu_exit_action, first)
         self.assertEqual((first["x"], first["y"]), (round(0.5 * 799), round(0.5 * 449)))
 
@@ -65,7 +68,8 @@ class MenuToExploreTest(unittest.TestCase):
         loop = PlayLoop()
         loop.tick(obs(0.0, b"menu"))
         loop.tick(obs(0.2, b"g1", last_action=SPACE))
-        self.assertEqual(loop.tick(obs(0.4, b"g2", last_action=SKIP)), SKIP)
+        loop.tick(obs(0.4, b"g2", last_action=SKIP))
+        self.assertEqual(loop.tick(obs(0.6, b"g3", last_action=SKIP)), SKIP)
         self.assertNotEqual(loop.mode, Mode.START_MENU)
 
     def test_skip_rule_still_wins_while_a_sequence_runs(self):
@@ -91,6 +95,7 @@ class ReplayTest(unittest.TestCase):
         loop = PlayLoop()
         loop.tick(obs(0.0, b"menu"))
         loop.tick(obs(0.2, b"game", last_action=SPACE))
+        loop.tick(obs(0.4, b"game2", last_action=SKIP))
         return loop
 
     def test_reload_replays_recorded_action_immediately(self):
@@ -103,6 +108,7 @@ class ReplayTest(unittest.TestCase):
         loop = self._in_game_loop()
         loop.tick(obs(10.0, b"title", last_action={"tool": "skip", "dropped": "relaunch"}))
         loop.tick(obs(10.2, b"game2", last_action=SPACE))
+        loop.tick(obs(10.4, b"game3", last_action=SKIP))
         self.assertEqual(loop.mode, Mode.EXPLORE)
 
     def test_reload_title_frame_is_not_mistaken_for_menu_exit(self):
@@ -127,6 +133,7 @@ class ReplayTest(unittest.TestCase):
         loop = Dying()
         loop.tick(obs(0.0, b"menu"))
         loop.tick(obs(0.2, b"game", last_action=SPACE))
+        loop.tick(obs(0.4, b"game2", last_action=SKIP))
         loop.die = True
         action = loop.tick(obs(5.0, b"gameover", last_action=SKIP))
         self.assertEqual(action, SPACE)

@@ -7,17 +7,21 @@ Structure first: perception and goal extraction are stubs that a later task fill
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .actions import SKIP, Action, should_skip, validate_action
 from .launch import LaunchPlan, parse_launch_candidates
 from .memory import Memory
 from .modes import Mode, ModeSignals, decide_mode
+from .perception import FRAME_CHANGE_THRESHOLD, MENU_EXIT_DIFF, frame_difference
 from .review import ReviewLedger
 
 DEFAULT_WIDTH = 1600
 DEFAULT_HEIGHT = 900
 REPLAY_RETRY_LIMIT = 2
+# Leaving START_MENU needs an effective change (difference >= MENU_EXIT_DIFF) on this many consecutive ticks, so a
+# one-tick blip or an animated menu is not mistaken for the game starting.
+MENU_EXIT_CONFIRM_TICKS = 2
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
@@ -44,6 +48,7 @@ class Perception:
     """Stage 2 output: the three per-tick state questions."""
 
     frame_changed: bool = False
+    difference: float = 0.0
     scene_changed: bool = False
     returned_to_menu: bool = False
     in_menu: bool = True
@@ -53,7 +58,8 @@ class Perception:
 class PlayLoop:
     """Runs the six stages once per ~200 ms tick."""
 
-    def __init__(self) -> None:
+    def __init__(self, difference_fn: Callable[[Any, Any], float] | None = None) -> None:
+        self._difference_fn = difference_fn or frame_difference
         self.memory = Memory()
         self.review = ReviewLedger()
         self.goal = GoalCard()
@@ -71,6 +77,9 @@ class PlayLoop:
         self._next_is_replay = False
         self._replay_failures = 0
         self._baseline_pending = True
+        self._confirm_action: Action | None = None
+        self._confirm_is_replay = False
+        self._confirm_ticks = 0
 
     def is_new_game(self, obs: Any) -> bool:
         """Elapsed time went backwards, or did not move with an empty last_action."""
@@ -100,18 +109,27 @@ class PlayLoop:
 
     # Stage 2
     def perceive(self, obs: Any) -> Perception:
-        """Stub: frame change by raw bytes equality; the first frame after a (re)entry only sets the baseline.
+        """Tolerant frame diff against the previous frame; the first frame after a (re)entry only sets the baseline.
 
-        Locating the player, detecting a return to the menu, and tolerant frame diffs come later.
+        `difference` is the raw normalised difference; `frame_changed` is that difference past the noise tolerance.
+        Locating the player and detecting a return to the menu come later.
         """
         image = _get(obs, "image")
         if self._baseline_pending:
             self._baseline_pending = False
-            changed = False
+            difference = 0.0
         else:
-            changed = image is not None and image != self._last_frame
+            difference = self._safe_difference(self._last_frame, image)
         self._last_frame = image
-        return Perception(frame_changed=bool(changed), in_menu=self._in_menu)
+        changed = difference > 0.0 and difference >= FRAME_CHANGE_THRESHOLD
+        return Perception(frame_changed=changed, difference=difference, in_menu=self._in_menu)
+
+    def _safe_difference(self, prev: Any, cur: Any) -> float:
+        try:
+            value = float(self._difference_fn(prev, cur))
+        except Exception:
+            return 0.0
+        return max(0.0, min(1.0, value)) if value == value else 0.0
 
     # Stage 3
     def decide_mode(self, perception: Perception) -> Mode:
@@ -132,6 +150,8 @@ class PlayLoop:
         if should_skip(program_left, emergency):
             return dict(SKIP)
         if mode == Mode.START_MENU:
+            if self._confirm_action is not None:
+                return dict(SKIP)
             return self._launch_action()
         return dict(SKIP)
 
@@ -154,24 +174,61 @@ class PlayLoop:
         self._pending_launch = None
         self._replay_failures = 0
         self._baseline_pending = True
+        self._clear_confirmation()
 
-    def _update_menu_state(self, perception: Perception) -> None:
-        """The previous tick's launch action shows up in this tick's frame (one-tick latency)."""
-        pending, was_replay = self._pending_launch, self._pending_is_replay
-        self._pending_launch = None
-        if not self._in_menu or pending is None:
-            return
-        if perception.frame_changed:
-            self._in_menu = False
-            self._replay_failures = 0
-            self.memory.game.menu_exit_action = dict(pending)
-            key = pending.get("key")
-            if isinstance(key, str):
-                self.memory.game.good_keys.add(key)
-        elif was_replay:
+    def _clear_confirmation(self) -> None:
+        self._confirm_action = None
+        self._confirm_is_replay = False
+        self._confirm_ticks = 0
+
+    def _leave_menu(self) -> None:
+        action = self._confirm_action or {}
+        self._clear_confirmation()
+        self._in_menu = False
+        self._replay_failures = 0
+        self.memory.game.menu_exit_action = dict(action)
+        key = action.get("key")
+        if isinstance(key, str):
+            self.memory.game.good_keys.add(key)
+
+    def _fail_attempt(self, was_replay: bool) -> None:
+        if was_replay:
             self._replay_failures += 1
         elif self._launch_plan is not None:
             self._launch_plan.advance()
+
+    def _update_menu_state(self, perception: Perception) -> None:
+        """The previous tick's launch action shows up in this tick's frame (one-tick latency).
+
+        Leaving the menu is sustained: the first effective change (difference >= MENU_EXIT_DIFF) is attributed to the
+        launch action pending from the tick before and starts a confirmation; the menu is only left once
+        MENU_EXIT_CONFIRM_TICKS consecutive ticks were effective. A tick without effective change cancels the
+        confirmation and counts as a failed attempt. While confirming, choose_action returns skip.
+        """
+        pending, was_replay = self._pending_launch, self._pending_is_replay
+        self._pending_launch = None
+        if not self._in_menu:
+            return
+        effective = perception.difference >= MENU_EXIT_DIFF
+        if self._confirm_action is not None:
+            if not effective:
+                self._fail_attempt(self._confirm_is_replay)
+                self._clear_confirmation()
+                return
+            self._confirm_ticks += 1
+            if self._confirm_ticks >= MENU_EXIT_CONFIRM_TICKS:
+                self._leave_menu()
+            return
+        if pending is None:
+            return
+        if effective:
+            self._confirm_action = dict(pending)
+            self._confirm_is_replay = was_replay
+            self._confirm_ticks = 1
+            if self._confirm_ticks >= MENU_EXIT_CONFIRM_TICKS:
+                self._leave_menu()
+        else:
+            self._fail_attempt(was_replay)
 
     # Stage 5
     def remember(self, action: Action, perception: Perception) -> None:
