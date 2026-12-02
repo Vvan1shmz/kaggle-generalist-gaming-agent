@@ -10,12 +10,14 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from .actions import SKIP, Action, should_skip, validate_action
+from .launch import LaunchPlan, parse_launch_candidates
 from .memory import Memory
 from .modes import Mode, ModeSignals, decide_mode
 from .review import ReviewLedger
 
 DEFAULT_WIDTH = 1600
 DEFAULT_HEIGHT = 900
+REPLAY_RETRY_LIMIT = 2
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
@@ -43,6 +45,7 @@ class Perception:
 
     frame_changed: bool = False
     scene_changed: bool = False
+    returned_to_menu: bool = False
     in_menu: bool = True
     me_position: tuple[int, int] | None = None
 
@@ -61,6 +64,13 @@ class PlayLoop:
         self._stalled_s = 0.0
         self._explored_s = 0.0
         self.tick_count = 0
+        self._in_menu = True
+        self._launch_plan: LaunchPlan | None = None
+        self._pending_launch: Action | None = None
+        self._pending_is_replay = False
+        self._next_is_replay = False
+        self._replay_failures = 0
+        self._baseline_pending = True
 
     def is_new_game(self, obs: Any) -> bool:
         """Elapsed time went backwards, or did not move with an empty last_action."""
@@ -90,14 +100,18 @@ class PlayLoop:
 
     # Stage 2
     def perceive(self, obs: Any) -> Perception:
-        """Stub: frame change by raw bytes equality.
+        """Stub: frame change by raw bytes equality; the first frame after a (re)entry only sets the baseline.
 
-        Menu exit detection and locating the player come later, so the stub stays in START_MENU until then.
+        Locating the player, detecting a return to the menu, and tolerant frame diffs come later.
         """
         image = _get(obs, "image")
-        changed = image is not None and image != self._last_frame
+        if self._baseline_pending:
+            self._baseline_pending = False
+            changed = False
+        else:
+            changed = image is not None and image != self._last_frame
         self._last_frame = image
-        return Perception(frame_changed=bool(changed), in_menu=self.mode == Mode.START_MENU)
+        return Perception(frame_changed=bool(changed), in_menu=self._in_menu)
 
     # Stage 3
     def decide_mode(self, perception: Perception) -> Mode:
@@ -117,9 +131,47 @@ class PlayLoop:
         emergency = perception.scene_changed
         if should_skip(program_left, emergency):
             return dict(SKIP)
-        if mode == Mode.START_MENU and self.memory.game.menu_exit_action:
-            return dict(self.memory.game.menu_exit_action)
+        if mode == Mode.START_MENU:
+            return self._launch_action()
         return dict(SKIP)
+
+    def _launch_action(self) -> Action:
+        """Replay the learned menu-exit action first; fall back to the parsed candidates if replay keeps failing."""
+        learned = self.memory.game.menu_exit_action
+        if learned and self._replay_failures < REPLAY_RETRY_LIMIT:
+            self._next_is_replay = True
+            return dict(learned)
+        self._next_is_replay = False
+        if self._launch_plan is None:
+            return dict(SKIP)
+        if learned and self._launch_plan.current == learned:
+            self._launch_plan.advance()
+        return self._launch_plan.current
+
+    def _enter_menu(self) -> None:
+        self._in_menu = True
+        self.mode = Mode.START_MENU
+        self._pending_launch = None
+        self._replay_failures = 0
+        self._baseline_pending = True
+
+    def _update_menu_state(self, perception: Perception) -> None:
+        """The previous tick's launch action shows up in this tick's frame (one-tick latency)."""
+        pending, was_replay = self._pending_launch, self._pending_is_replay
+        self._pending_launch = None
+        if not self._in_menu or pending is None:
+            return
+        if perception.frame_changed:
+            self._in_menu = False
+            self._replay_failures = 0
+            self.memory.game.menu_exit_action = dict(pending)
+            key = pending.get("key")
+            if isinstance(key, str):
+                self.memory.game.good_keys.add(key)
+        elif was_replay:
+            self._replay_failures += 1
+        elif self._launch_plan is not None:
+            self._launch_plan.advance()
 
     # Stage 5
     def remember(self, action: Action, perception: Perception) -> None:
@@ -132,6 +184,8 @@ class PlayLoop:
             self.review.mark_micro_review(elapsed_s)
 
     def tick(self, obs: Any, tools: Mapping[str, Any] | None = None) -> Action:
+        if _get(obs, "image") is None:
+            return dict(SKIP)
         elapsed = float(_get(obs, "elapsed_s", 0.0) or 0.0)
         info = _get(obs, "info", {}) or {}
         width = int(_get(info, "width", DEFAULT_WIDTH) or DEFAULT_WIDTH)
@@ -140,23 +194,35 @@ class PlayLoop:
         if self.is_new_game(obs):
             self.memory.on_new_game()
             self.goal = self.read_goal(info)
-            self.mode = Mode.START_MENU
+            self._launch_plan = LaunchPlan(parse_launch_candidates(info))
+            self._enter_menu()
             self._game_started_s = elapsed
             self._stalled_s = 0.0
             self._explored_s = 0.0
         elif self.is_reload(obs):
             self.memory.on_death_or_reload()
-            self.mode = Mode.START_MENU
+            self._enter_menu()
 
         perception = self.perceive(obs)
+        if perception.returned_to_menu and not self._in_menu:
+            self.memory.on_death_or_reload()
+            self._enter_menu()
+        self._update_menu_state(perception)
+        perception.in_menu = self._in_menu
         tick_s = 0.0 if self._last_elapsed is None else max(0.0, elapsed - self._last_elapsed)
-        self._stalled_s = 0.0 if perception.frame_changed else self._stalled_s + tick_s
+        if self._in_menu or perception.frame_changed:
+            self._stalled_s = 0.0
+        else:
+            self._stalled_s += tick_s
         if self.mode == Mode.EXPLORE:
             self._explored_s += tick_s
 
         self.mode = self.decide_mode(perception)
         action = self.choose_action(self.mode, obs, perception)
         action = validate_action(action, tools, width, height)
+        if self.mode == Mode.START_MENU and action.get("tool") != "skip":
+            self._pending_launch = dict(action)
+            self._pending_is_replay = self._next_is_replay
         self.remember(action, perception)
         self.micro_review(elapsed)
 
