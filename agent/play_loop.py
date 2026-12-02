@@ -10,6 +10,18 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
 from .actions import SKIP, Action, should_skip, validate_action
+from .explore import (
+    MAX_DEATH_CAUSES,
+    PROBE,
+    ExplorePlan,
+    PlanStep,
+    Probe,
+    ProbeResult,
+    StuckLadder,
+    Verdict,
+    build_stuck_attempts,
+    parse_control_probe_items,
+)
 from .launch import LaunchPlan, parse_launch_candidates
 from .memory import Memory
 from .modes import Mode, ModeSignals, decide_mode
@@ -22,6 +34,9 @@ REPLAY_RETRY_LIMIT = 2
 # Leaving START_MENU needs an effective change (difference >= MENU_EXIT_DIFF) on this many consecutive ticks, so a
 # one-tick blip or an animated menu is not mistaken for the game starting.
 MENU_EXIT_CONFIRM_TICKS = 2
+# STUCK bookkeeping is bounded: review errors per stall episode (ladder rounds) and per game.
+MAX_STUCK_ROUNDS_REPORTED = 3
+MAX_STUCK_REVIEW_ERRORS = 10
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
@@ -80,6 +95,16 @@ class PlayLoop:
         self._confirm_action: Action | None = None
         self._confirm_is_replay = False
         self._confirm_ticks = 0
+        self._width = DEFAULT_WIDTH
+        self._height = DEFAULT_HEIGHT
+        self._probes: list[Probe] = []
+        self._explore_plan: ExplorePlan | None = None
+        self._explore_judged: set[str] = set()
+        self._controllable_known = False
+        self._ladder: StuckLadder | None = None
+        self._ladder_round = 0
+        self._stuck_errors = 0
+        self._wanted: PlanStep | Probe | None = None
 
     def is_new_game(self, obs: Any) -> bool:
         """Elapsed time went backwards, or did not move with an empty last_action."""
@@ -137,7 +162,7 @@ class PlayLoop:
             in_menu=perception.in_menu,
             goal_card_ready=self.goal.ready,
             explored_s=self._explored_s,
-            controllable_known=perception.me_position is not None,
+            controllable_known=perception.me_position is not None or self._controllable_known,
             stalled_s=self._stalled_s,
         )
         return decide_mode(sig)
@@ -147,13 +172,123 @@ class PlayLoop:
         """Stub policy: obey the skip rule, otherwise per-mode placeholder. Real policies replace the bodies."""
         program_left = float(_get(obs, "program_left_s", 0.0) or 0.0)
         emergency = perception.scene_changed
+        self._wanted = None
         if should_skip(program_left, emergency):
             return dict(SKIP)
         if mode == Mode.START_MENU:
             if self._confirm_action is not None:
                 return dict(SKIP)
             return self._launch_action()
+        if mode == Mode.EXPLORE:
+            return self._explore_action()
+        if mode == Mode.STUCK:
+            return self._stuck_action()
         return dict(SKIP)
+
+    def _explore_action(self) -> Action:
+        step = self._explore_plan.peek() if self._explore_plan is not None else None
+        if step is None:
+            return dict(SKIP)
+        self._wanted = step
+        return step.action
+
+    def _stuck_action(self) -> Action:
+        if self._ladder is None:
+            self._ladder = self._new_ladder()
+        probe = self._ladder.peek()
+        if probe is None:
+            return dict(SKIP)
+        self._wanted = probe
+        return dict(probe.action)
+
+    def _new_ladder(self) -> StuckLadder:
+        game = self.memory.game
+        return StuckLadder(build_stuck_attempts(self._probes, game.good_keys, game.bad_keys, self._width, self._height))
+
+    def _commit_wanted(self, action: Action) -> None:
+        """Attribute an explore/stuck outcome only to what was emitted after the skip rule and schema validation.
+
+        A step blocked by the skip rule was never wanted (nothing to commit): the plan waits and wants it again. A probe
+        whose tool is missing from the live schema came back as skip: it is dropped (not judged, not retried).
+        """
+        wanted, self._wanted = self._wanted, None
+        if wanted is None:
+            return
+        if isinstance(wanted, PlanStep):
+            plan = self._explore_plan
+            if plan is None:
+                return
+            if wanted.kind == PROBE and action.get("tool") != wanted.action.get("tool"):
+                plan.drop()
+            else:
+                plan.commit(wanted)
+            return
+        ladder = self._ladder
+        if ladder is None:
+            return
+        if action.get("tool") != wanted.action.get("tool"):
+            ladder.drop()
+        else:
+            ladder.commit(wanted)
+
+    def _clear_exploration(self) -> None:
+        self._explore_plan = None
+        self._ladder = None
+        self._ladder_round = 0
+        self._wanted = None
+
+    def _observe_attempts(self, perception: Perception, info: Mapping[str, Any]) -> None:
+        """Judge the explore probe / stuck attempt committed on the previous tick against this tick's frame difference."""
+        if self._in_menu:
+            return
+        if self._explore_plan is not None:
+            result = self._explore_plan.observe(perception.difference)
+            if result is not None:
+                self._record_probe_result(result)
+        ladder = self._ladder
+        if ladder is None:
+            return
+        outcome = ladder.observe(perception.difference)
+        if outcome is not None and outcome[1]:
+            self._record_good(outcome[0].label)
+            self._ladder = None
+            self._ladder_round = 0
+        elif ladder.exhausted:
+            self._on_ladder_exhausted(ladder, info)
+
+    def _record_good(self, label: str) -> None:
+        self.memory.game.good_keys.add(label)
+        self.memory.game.bad_keys.discard(label)
+
+    def _record_probe_result(self, result: ProbeResult) -> None:
+        """GOOD fills good_keys and flips controllable_known; BAD fills bad_keys unless the key already worked.
+
+        INCONCLUSIVE sets neither. A key that already left the menu stays in good_keys even if it does nothing in the game
+        body. Every judged label counts as tried, so a restarted schedule only probes untried keys.
+        """
+        label = result.probe.label
+        self._explore_judged.add(label)
+        if result.verdict is Verdict.GOOD:
+            self._record_good(label)
+            self._controllable_known = True
+        elif result.verdict is Verdict.BAD and label not in self.memory.game.good_keys:
+            self.memory.game.bad_keys.add(label)
+
+    def _on_ladder_exhausted(self, ladder: StuckLadder, info: Mapping[str, Any]) -> None:
+        """Whole ladder tried without effect: re-read the goal card, note the cause and a prohibition, start a new round."""
+        tried = list(ladder.tried)
+        if tried:
+            self._ladder_round += 1
+            game = self.memory.game
+            self.goal = self.read_goal(info)
+            cause = f"stuck: no screen change after {len(tried)} alternatives (round {self._ladder_round})"
+            game.death_causes.append(cause)
+            del game.death_causes[:-MAX_DEATH_CAUSES]
+            game.prohibition = "do not repeat: " + ", ".join(tried) + " (no screen change while stuck)"
+            if self._ladder_round <= MAX_STUCK_ROUNDS_REPORTED and self._stuck_errors < MAX_STUCK_REVIEW_ERRORS:
+                self.review.record_error("decide_mode", cause, 2)
+                self._stuck_errors += 1
+        self._ladder = self._new_ladder()
 
     def _launch_action(self) -> Action:
         """Replay the learned menu-exit action first; fall back to the parsed candidates if replay keeps failing."""
@@ -175,6 +310,7 @@ class PlayLoop:
         self._replay_failures = 0
         self._baseline_pending = True
         self._clear_confirmation()
+        self._clear_exploration()
 
     def _clear_confirmation(self) -> None:
         self._confirm_action = None
@@ -190,6 +326,8 @@ class PlayLoop:
         key = action.get("key")
         if isinstance(key, str):
             self.memory.game.good_keys.add(key)
+        untried = [p for p in self._probes if p.label not in self._explore_judged]
+        self._explore_plan = ExplorePlan(untried)
 
     def _fail_attempt(self, was_replay: bool) -> None:
         if was_replay:
@@ -247,9 +385,14 @@ class PlayLoop:
         info = _get(obs, "info", {}) or {}
         width = int(_get(info, "width", DEFAULT_WIDTH) or DEFAULT_WIDTH)
         height = int(_get(info, "height", DEFAULT_HEIGHT) or DEFAULT_HEIGHT)
+        self._width, self._height = width, height
 
         if self.is_new_game(obs):
             self.memory.on_new_game()
+            self._probes = parse_control_probe_items(info)
+            self._explore_judged.clear()
+            self._controllable_known = False
+            self._stuck_errors = 0
             self.goal = self.read_goal(info)
             self._launch_plan = LaunchPlan(parse_launch_candidates(info))
             self._enter_menu()
@@ -266,6 +409,7 @@ class PlayLoop:
             self._enter_menu()
         self._update_menu_state(perception)
         perception.in_menu = self._in_menu
+        self._observe_attempts(perception, info)
         tick_s = 0.0 if self._last_elapsed is None else max(0.0, elapsed - self._last_elapsed)
         if self._in_menu or perception.frame_changed:
             self._stalled_s = 0.0
@@ -275,8 +419,12 @@ class PlayLoop:
             self._explored_s += tick_s
 
         self.mode = self.decide_mode(perception)
+        if self.mode != Mode.STUCK:
+            self._ladder = None
+            self._ladder_round = 0
         action = self.choose_action(self.mode, obs, perception)
         action = validate_action(action, tools, width, height)
+        self._commit_wanted(action)
         if self.mode == Mode.START_MENU and action.get("tool") != "skip":
             self._pending_launch = dict(action)
             self._pending_is_replay = self._next_is_replay

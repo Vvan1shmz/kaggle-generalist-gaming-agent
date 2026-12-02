@@ -23,7 +23,7 @@ The human reviews the final diff and the ALL GREEN proof instead of checking eve
   commands/loop.md        # /loop <task> orchestrator, max 5 cycles
 CLAUDE.md                 # stop rules (6 conditions), red lines, escalation protocol, short project context
 docs/play-loop-design.md  # approved play-loop design: the gate for builder work
-agent/                    # pure play-loop logic: modes, actions, launch (menu exit), perception (frame diff), memory tiers, review, PlayLoop
+agent/                    # pure play-loop logic: modes, actions, launch (menu exit), explore (control probes + stuck ladder), perception (frame diff), memory tiers, review, PlayLoop
 submission/agent.py       # Kaggle entry point (Agent.step); stub today, always legal (skip)
 tests/                    # unit tests + design-contract tests
 scripts/check.sh          # the single aggregate check
@@ -76,12 +76,17 @@ reports it as `SKIPPED`, never as a pass. Enable with `GGA_SMOKE=1 make check` o
 - Single-variable review ledger in `agent/review.py`.
 - `Agent.step()` never raises; any exception returns `skip`.
 
-Perception, goal extraction and per-mode policies are stubs that return `skip`: structure first, no GPU required.
+EXPLORE and STUCK have real generic logic in `agent/explore.py` (no game knowledge): EXPLORE short-presses the control keys
+named in `controls`/`description` (arrows, WASD, Space, Enter, centre click) between empty control beats for about 2.4 s and
+files each key under `memory.game.good_keys` / `bad_keys` by comparing its frame difference with the idle-noise estimate;
+STUCK walks a ladder (direction keys, other keys, edge clicks), keeps a key that changes the screen, and on a full miss
+re-reads the goal card, notes a death cause plus a prohibition and reports to the review ledger. SCORE-mode policy, player
+locating and goal extraction are still stubs that return `skip`: structure first, no GPU required.
 
 ## Next steps (not done)
 
 - Adapter from the plain-dict `Action` to the official `Action` type of the competition kit.
-- START_MENU launch/replay is done with tolerant frame differencing (`agent/perception.py`, optional Pillow, byte-compare fallback) and a sustained 2-tick menu exit, so animated menus are not mistaken for game start. The next gap is real player-locating and stuck handling, then explore/score policies (heuristics first, VLM later).
+- START_MENU launch/replay is done with tolerant frame differencing (`agent/perception.py`, optional Pillow, byte-compare fallback) and a sustained 2-tick menu exit, so animated menus are not mistaken for game start. Explore probing and stuck recovery are done (`agent/explore.py`). Next gaps: SCORE-mode policy, player locating, goal-card extraction (heuristics first, VLM later), then the real smoke.
 - Real 4-game smoke, then Kaggle packaging, both infra black box.
 
 ## Models and secrets
