@@ -23,7 +23,7 @@ The human reviews the final diff and the ALL GREEN proof instead of checking eve
   commands/loop.md        # /loop <task> orchestrator, max 5 cycles
 CLAUDE.md                 # stop rules (6 conditions), red lines, escalation protocol, short project context
 docs/play-loop-design.md  # approved play-loop design: the gate for builder work
-agent/                    # pure play-loop logic: modes, actions, memory tiers, review, PlayLoop
+agent/                    # pure play-loop logic: modes, actions, launch (menu exit), memory tiers, review, PlayLoop
 submission/agent.py       # Kaggle entry point (Agent.step); stub today, always legal (skip)
 tests/                    # unit tests + design-contract tests
 scripts/check.sh          # the single aggregate check
@@ -81,7 +81,7 @@ Perception, goal extraction and per-mode policies are stubs that return `skip`: 
 ## Next steps (not done)
 
 - Adapter from the plain-dict `Action` to the official `Action` type of the competition kit.
-- Menu-exit detection, then explore/score policies (heuristics first, VLM later).
+- START_MENU launch/replay is done, using raw-bytes frame change; a tolerant perceptual diff (animated menus) is next, then explore/score policies (heuristics first, VLM later).
 - Real 4-game smoke, then Kaggle packaging, both infra black box.
 
 ## Models and secrets
