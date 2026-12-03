@@ -263,11 +263,16 @@ class ExplorePlan:
         if step is not None and step.probe is not None:
             self.dropped.append(step.probe.label)
 
-    def observe(self, difference: float) -> ProbeResult | None:
+    def observe(self, difference: float, reliable: bool = True) -> ProbeResult | None:
+        """Judge what was committed on the previous tick. An unreliable difference (byte equality instead of a pixel
+        measure, see perception.compare_frames) is never noise and never a verdict: probes come out INCONCLUSIVE."""
         step, self._pending = self._pending, None
         if step is None:
             return None
         if step.kind == BEAT:
+            if not reliable:
+                self._afterglow = False
+                return None
             if self._afterglow:
                 self._afterglow = False
             else:
@@ -276,7 +281,8 @@ class ExplorePlan:
             return None
         if step.kind != PROBE or step.probe is None:
             return None
-        result = ProbeResult(step.probe, difference, self.noise, judge_probe(difference, self.noise))
+        verdict = judge_probe(difference, self.noise) if reliable else Verdict.INCONCLUSIVE
+        result = ProbeResult(step.probe, difference, self.noise, verdict)
         self.results[step.probe.label] = result
         self._afterglow = result.verdict is Verdict.GOOD
         return result
@@ -350,12 +356,14 @@ class StuckLadder:
             self.tried.remove(probe.label)
             self.tried.reverse()
 
-    def observe(self, difference: float) -> tuple[Probe, bool] | None:
-        """(attempt, worked) for the attempt committed on the previous tick, or None when nothing was pending."""
+    def observe(self, difference: float, reliable: bool = True) -> tuple[Probe, bool] | None:
+        """(attempt, worked) for the attempt committed on the previous tick, or None when nothing was pending.
+
+        An unreliable difference never counts as "worked"."""
         probe, self._pending = self._pending, None
         if probe is None:
             return None
-        return probe, difference >= FRAME_CHANGE_THRESHOLD
+        return probe, reliable and difference >= FRAME_CHANGE_THRESHOLD
 
     @property
     def exhausted(self) -> bool:

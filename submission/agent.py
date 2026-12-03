@@ -54,8 +54,9 @@ def _get(obj: Any, name: str, default: Any = None) -> Any:
 class Agent:
     """One instance plays all 32 games; memory persists across games according to the three tiers."""
 
-    def __init__(self, step_log_path: str | None = None) -> None:
-        self.loop = PlayLoop()
+    def __init__(self, step_log_path: str | None = None, loop: PlayLoop | None = None) -> None:
+        """`loop` lets a local tool or test inject a PlayLoop (e.g. with a decoder); the harness builds `Agent()`."""
+        self.loop = loop if loop is not None else PlayLoop()
         self._global_step = 0
         self._game_step = 0
         self._step_log = StepLogger(None)

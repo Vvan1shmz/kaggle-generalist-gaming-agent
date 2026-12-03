@@ -8,6 +8,12 @@ ENTER = {"tool": "press_key", "key": "Enter"}
 SKIP = {"tool": "skip"}
 
 
+def byte_difference(prev, cur):
+    """The numeric difference the old byte comparison gave (0.0 identical, 1.0 different), now injected explicitly:
+    byte equality is flagged unreliable by the default perception and no longer decides a menu exit."""
+    return 0.0 if prev == cur else 1.0
+
+
 def obs(elapsed, image, controls="Press Space to start", last_action=None, program_left=0.0, **info):
     return {
         "image": image,
@@ -20,25 +26,25 @@ def obs(elapsed, image, controls="Press Space to start", last_action=None, progr
 
 class MenuToExploreTest(unittest.TestCase):
     def test_first_tick_emits_launch_action_in_start_menu(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         self.assertEqual(loop.tick(obs(0.0, b"m0")), SPACE)
         self.assertEqual(loop.mode, Mode.START_MENU)
 
     def test_unchanged_menu_stays_in_start_menu_and_tries_next_candidate(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         loop.tick(obs(0.0, b"m"))
         self.assertEqual(loop.tick(obs(0.2, b"m", last_action=SPACE)), ENTER)
         self.assertEqual(loop.mode, Mode.START_MENU)
         self.assertIsNone(loop.memory.game.menu_exit_action)
 
     def test_first_frame_never_counts_as_a_menu_change(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         loop.tick(obs(0.0, b"m0"))
         self.assertEqual(loop.mode, Mode.START_MENU)
         self.assertIsNone(loop.memory.game.menu_exit_action)
 
     def test_frame_change_after_launch_moves_to_explore_and_records_action(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         loop.tick(obs(0.0, b"menu"))
         loop.tick(obs(0.2, b"game", last_action=SPACE))
         action = loop.tick(obs(0.4, b"game2", last_action=SKIP))
@@ -48,7 +54,7 @@ class MenuToExploreTest(unittest.TestCase):
         self.assertEqual(action, SKIP)
 
     def test_recorded_action_is_the_one_that_worked_not_the_first_guess(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         loop.tick(obs(0.0, b"menu"))
         loop.tick(obs(0.2, b"menu", last_action=SPACE))
         loop.tick(obs(0.4, b"game", last_action=ENTER))
@@ -57,7 +63,7 @@ class MenuToExploreTest(unittest.TestCase):
         self.assertEqual(loop.mode, Mode.EXPLORE)
 
     def test_click_menu_records_viewport_scaled_click(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         first = loop.tick(obs(0.0, b"menu", controls="Click Play", width=800, height=450))
         loop.tick(obs(0.2, b"game", controls="Click Play", width=800, height=450, last_action=first))
         loop.tick(obs(0.4, b"game2", controls="Click Play", width=800, height=450, last_action=SKIP))
@@ -65,7 +71,7 @@ class MenuToExploreTest(unittest.TestCase):
         self.assertEqual((first["x"], first["y"]), (round(0.5 * 799), round(0.5 * 449)))
 
     def test_no_launch_actions_after_leaving_menu(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         loop.tick(obs(0.0, b"menu"))
         loop.tick(obs(0.2, b"g1", last_action=SPACE))
         loop.tick(obs(0.4, b"g2", last_action=SKIP))
@@ -73,26 +79,26 @@ class MenuToExploreTest(unittest.TestCase):
         self.assertNotEqual(loop.mode, Mode.START_MENU)
 
     def test_skip_rule_still_wins_while_a_sequence_runs(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         loop.tick(obs(0.0, b"menu"))
         self.assertEqual(loop.tick(obs(0.2, b"menu", last_action=SPACE, program_left=0.8)), SKIP)
         self.assertEqual(loop.tick(obs(0.4, b"menu", last_action=SKIP)), ENTER)
 
     def test_score_still_requires_leaving_menu(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         loop.tick(obs(0.0, b"menu"))
         for i in range(1, 6):
             loop.tick(obs(0.2 * i, b"menu", last_action=SPACE))
         self.assertNotEqual(loop.mode, Mode.SCORE)
 
     def test_missing_image_is_skip(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         self.assertEqual(loop.tick({"elapsed_s": 0.0, "info": {}}), SKIP)
 
 
 class ReplayTest(unittest.TestCase):
     def _in_game_loop(self):
-        loop = PlayLoop()
+        loop = PlayLoop(difference_fn=byte_difference)
         loop.tick(obs(0.0, b"menu"))
         loop.tick(obs(0.2, b"game", last_action=SPACE))
         loop.tick(obs(0.4, b"game2", last_action=SKIP))
@@ -130,7 +136,7 @@ class ReplayTest(unittest.TestCase):
                 p.returned_to_menu = self.die
                 return p
 
-        loop = Dying()
+        loop = Dying(difference_fn=byte_difference)
         loop.tick(obs(0.0, b"menu"))
         loop.tick(obs(0.2, b"game", last_action=SPACE))
         loop.tick(obs(0.4, b"game2", last_action=SKIP))

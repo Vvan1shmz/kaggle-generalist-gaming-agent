@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import agent.perception as perception
+from agent.launch import LaunchPolicy
 from agent.modes import Mode
 from agent.perception import MENU_EXIT_DIFF, frame_difference
 from agent.play_loop import PlayLoop
@@ -29,7 +30,7 @@ class Run:
     """Drives an Agent one observation per call with realistic last_action feedback."""
 
     def __init__(self, width=1600, height=1000, agent=None, tools=None, **info):
-        self.agent = agent or Agent(step_log_path="")
+        self.agent = agent or Agent(step_log_path="", loop=PlayLoop(difference_fn=lambda a, b: 0.0 if a == b else 1.0))
         self.width, self.height, self.info = width, height, info
         self.tools = tools if tools is not None else make_tools(width, height)
         self.t = 0.0
@@ -320,7 +321,12 @@ class JpegFrameTest(unittest.TestCase):
         return run
 
     def test_jpeg_bytes_drive_menu_exit(self):
-        run = self.leave_menu_with_jpegs()
+        def decoder(data):
+            return [255] * 32 * 18 if data == JPEG_BRIGHT else [0] * 32 * 18
+
+        run = self.leave_menu_with_jpegs(
+            Agent(step_log_path="", loop=PlayLoop(decoder=decoder, policy=LaunchPolicy(idle_ticks=0)))
+        )
         self.assertEqual(run.agent.loop.mode, Mode.EXPLORE)
 
     def test_identical_jpegs_do_not_leave_the_menu(self):
@@ -338,8 +344,13 @@ class JpegFrameTest(unittest.TestCase):
             self.assertIsNone(perception.decode_thumbnail(JPEG_DARK))
             self.assertEqual(frame_difference(JPEG_DARK, JPEG_DARK), 0.0)
             self.assertEqual(frame_difference(JPEG_DARK, JPEG_BRIGHT), 1.0)
-            run = self.leave_menu_with_jpegs()
-            self.assertEqual(run.agent.loop.mode, Mode.EXPLORE)
+            run = Run(agent=Agent(step_log_path=""))
+            for frame in (JPEG_DARK, JPEG_BRIGHT, JPEG_DARK, JPEG_BRIGHT, JPEG_DARK, JPEG_BRIGHT):
+                action = run.step(image=frame)
+                check_official_action(self, action, run.width, run.height)
+                self.assertTrue(action.meta["legal"])
+                self.assertTrue(run.agent.loop._in_menu)
+                self.assertNotEqual(run.agent.loop.mode, Mode.EXPLORE)
 
     def test_decoder_hook_replaces_pillow(self):
         def decoder(data):
