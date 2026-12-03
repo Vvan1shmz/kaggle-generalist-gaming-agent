@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
 from .actions import SKIP, Action, should_skip, validate_action
+from .audit import FAIL, PASS, PASS_MARGIN, ControlRound
 from .explore import (
     MAX_DEATH_CAUSES,
     PROBE,
@@ -36,7 +37,7 @@ from .perception import (
 )
 from .protocol_adapter import normalize_tools, viewport_from
 from .review import ReviewLedger
-from .scene import CADENCE_K, LATE_EFFECT_TICKS, SceneReading, SceneTracker
+from .scene import CADENCE_K, CELL_FLOOR, LATE_EFFECT_TICKS, MAX_LEVEL, SceneReading, SceneTracker
 from .score import ScorePolicy
 
 DEFAULT_WIDTH = 1600
@@ -84,29 +85,91 @@ RETURN_CONFIRM_TICKS = 3
 # RESCUE_TICKS: a scene that stays far from the verified menu baseline for this many ticks (a confirm window plus an attempt's
 # settle window) and shows activity above the menu's own is re-declared as a launch even though nothing we sent explains it.
 RESCUE_TICKS = MENU_EXIT_CONFIRM_TICKS + SETTLE_TICKS
-# Control audit: a verified launch is provisional until a control has answered *repeatedly*. A single probe answer is no
-# evidence: a menu region that animates by itself (a carousel, a ticker) answers one press in P by coincidence, and every
-# verification path counts such a coincidence. After AUDIT_TRIAL_S seconds of game the loop presses a label that answered once
-# (or, failing that, the launch action) AUDIT_TRIALS times with control beats in between (the explore schedule). The press is
-# *answered* when the screen shows activity above its own noise (the tracker's `active`) inside the probe's judging window:
-# AUDIT_TRIAL_PASS answers, and more than the control beats showed by themselves, are evidence (a coincidence passes with
-# probability of the order of (1/P)^4 for a screen that swaps every P ticks).
-# The launch is withdrawn as unverified only on conclusive negative evidence: at most AUDIT_TRIALS - AUDIT_TRIAL_PASS answers
-# in the trial of every tried label (a trial with an unreliable tick is void), or no label to try and AUDIT_BAD_PROBES probes
-# judged BAD by AUDIT_WINDOW_S; and only for a screen that is judgeable: it moves on its own in at least AUDIT_BURSTS separate
-# bursts (several events, not one run of motion that ends in a static screen: that is a game that ended, which STUCK and the
-# return-to-menu rules handle) and on at most AUDIT_CONSTANT_SHARE of the ticks (a sprite, an animation or a scrolling world
-# moves on nearly all of them: a press cannot be told from the motion, so such a launch is kept and no trial is spent on it).
+# Control audit (F4, F5): a verified launch is provisional until it is shown that the screen does not merely move by itself. A
+# single probe answer is no evidence: a menu region that animates by itself (a carousel, a ticker) answers one press in P by
+# coincidence, and every verification path counts such a coincidence.
+# * Attribution (F5): screen activity inside the answer window of any input the loop sent (explore probe, SCORE program, stuck
+#   attempt, trial press: anything that actually ran) belongs to that input and is never evidence that the screen moves by
+#   itself. A tick is "quiet" only when no input and no running program lies within AUDIT_ANSWER_TICKS of it (and it does not
+#   continue an answer that began inside the window). AUDIT_ANSWER_TICKS (3.2 s) is the documented bound for the response
+#   latency of a game; a slower response is not attributed.
+# * The first AUDIT_TRIAL_S seconds are normal play for the audit's judgement; the hold starts AUDIT_HOLD_LEAD_S (3.2 s =
+#   AUDIT_ANSWER_TICKS ticks) earlier so that the first quiet tick (one that is not within the answer window of the last input)
+#   comes at AUDIT_TRIAL_S. Then, if the screen was not in near-constant motion over those seconds (a
+#   game that answers or moves on more than AUDIT_CONSTANT_SHARE of its ticks cannot be told from motion by presses: it is
+#   kept), the audit holds all input (skip) so quiet ticks exist. The hold ends, and the launch is kept, at the latest
+#   AUDIT_WINDOW_S seconds after the verification whatever the screen shows (also when the frames are unreliable), and it is
+#   suspended while one of the last AUDIT_RELIABLE_TICKS ticks was unreliable. A screen is judgeable only if its quiet ticks
+#   (at least AUDIT_SHARE_TICKS of them: the screen's own share of active ticks is not estimated from fewer) show at least
+#   AUDIT_BURSTS separate bursts of activity, on at most AUDIT_CONSTANT_SHARE of those ticks. A static screen (no burst in
+#   AUDIT_STATIC_TICKS quiet ticks) or one with too few quiet ticks is not judgeable and the launch is kept: a game that does
+#   nothing until it is pressed is exactly that.
+# * Trial (agent/audit.py): only for a judgeable screen. A round presses a lead control, measures its response delay (at most
+#   AUDIT_TRIAL_DELAY_TICKS), presses n more times at jittered spacings and counts the follow-up presses followed by activity at
+#   that delay (+-1 tick). n is AUDIT_FOLLOWUPS (4) on a quiet screen. When a window of that width would show activity by
+#   itself with more than AUDIT_BUSY_NULL probability q (the larger of the independent-ticks estimate and the measured share of
+#   3-tick windows among the last AUDIT_QUIET_LOG quiet ticks: periodic activity fills more windows), n grows to the smallest
+#   value that leaves the pass bar one unanswered press of room, (PASS_MARGIN + 1) / (1 - q), at least AUDIT_FOLLOWUPS_BUSY (6)
+#   and at most AUDIT_FOLLOWUPS_MAX (10). With E the answers the screen's own activity predicts (n x q) and H the answered
+#   presses, the round passes at H >= the pass bar (AUDIT_ROUND_PASS, or AUDIT_ROUND_PASS_BUSY when busy) and H - E >=
+#   PASS_MARGIN, fails at H - E <= FAIL_MARGIN, and is void between the two bars (the launch is kept). It is also void when
+#   the pass bar exceeds n (the screen is too busy for n presses to prove anything: nothing is pressed), on a frozen screen
+#   and on an unreliable tick. A pass proves the launch.
+# * Footprint (F11): on quiet ticks the loop also records which thumbnail cells changed (by more than the scene tracker's
+#   CELL_FLOOR): the cells the screen moves on by itself. When the activity null q is above AUDIT_BUSY_NULL and those cells
+#   are known, the round is judged by fresh activity only (a tick that changes a cell outside that set): the lead's delay and
+#   every answer are measured on it, and q is the share of 3-tick windows among the last AUDIT_NOVEL_TICKS quiet ticks that
+#   brought a cell not seen before (the larger of the independent and the windowed estimate, as above). A cursor, a ticker or
+#   a logo block that animates by itself ends up in the set and answers nothing; the player's cells do not. A footprint round
+#   that cannot pass (new cells keep appearing) falls back to the activity round, and a round that cannot pass either keeps
+#   the launch. A frozen screen is still told by plain activity. What it cannot tell apart: a game whose keys only move the
+#   self-moving thing along its own path (their answer is inside the set); two failed footprint rounds withdraw it.
+# * Withdrawal needs AUDIT_FAILED_ROUNDS failed rounds that are independent measurements: each has its own lead press and
+#   delay and uses the next label of the set (so keys and directions vary); the second starts AUDIT_FRESH_QUIET_TICKS ticks
+#   after the first ended with no input (the first's last answer window has passed by then), and the screen must still be
+#   judgeable at the second failure. Rounds start until AUDIT_WINDOW_S; the whole audit ends, launch kept, AUDIT_MAX_S after
+#   the verification, a round in progress included. A return to the menu interrupts an audit: its evidence is carried to the
+#   replay of the launch and to a new verification of the page within AUDIT_MAX_S.
+#   The launch whose audit was interrupted joins the chain of the new verification; a withdrawal condemns the whole chain, so
+#   that a menu is not "verified" again by the replay (trusted without an audit) of an earlier launch it already inherited.
+# * A scene cut is not self-motion: a tick that changes more than AUDIT_SELF_CELL_SHARE of the thumbnail cells never joins the
+#   footprint (a death or level change would otherwise make every later answer look like the screen's own motion). The hold
+#   is released when a change of more than AUDIT_PAGE_CUT_SHARE of the cells is followed by AUDIT_PAGE_STATIC_TICKS still ticks
+#   (a game-over page; the stuck handler can then return the loop to the menu) and resumes when the page moves again.
+# * Labels the audit may press: the controls that answered inside the game (explore/stuck probes judged GOOD), the launch
+#   label and the parsed control probes, except Enter/Return/Escape and a click at the launch position. No label, no
+#   trial, no withdrawal. A verified launch is pressed at most AUDIT_MAX_PRESSES times by the audit in total.
 AUDIT_WINDOW_S = 20.0
+AUDIT_MAX_S = 40.0
+AUDIT_RELIABLE_TICKS = 3
+AUDIT_SHARE_TICKS = 30
+AUDIT_FRESH_QUIET_TICKS = 3
+AUDIT_BUSY_NULL = 0.25
+AUDIT_FOLLOWUPS_BUSY = 6
+AUDIT_FOLLOWUPS_MAX = 10
+AUDIT_QUIET_LOG = 200
+AUDIT_NOVEL_TICKS = 20
+AUDIT_SELF_CELL_SHARE = 0.25
+AUDIT_PAGE_CUT_SHARE = 0.5
+AUDIT_PAGE_STATIC_TICKS = 16
+AUDIT_ROUND_PASS_BUSY = 4
 AUDIT_TRIAL_S = 5.0
-AUDIT_TRIALS = 6
-AUDIT_TRIAL_PASS = 4
-AUDIT_BAD_PROBES = 3
-AUDIT_MAX_LABELS = 2
+AUDIT_HOLD_LEAD_S = 3.2
 AUDIT_BURSTS = 3
-# A screen that moves on more than this share of the ticks is in constant motion (a sprite, an animation, a scrolling world):
-# whether a press changed anything cannot be told from the motion, so such a launch is never withdrawn on that evidence.
 AUDIT_CONSTANT_SHARE = 0.4
+AUDIT_ANSWER_TICKS = 16
+AUDIT_TRIAL_DELAY_TICKS = 8
+AUDIT_MIN_QUIET_TICKS = 10
+AUDIT_MIN_TICKS = 8
+AUDIT_NEAR_CONSTANT_SHARE = 0.8
+AUDIT_STATIC_TICKS = 40
+AUDIT_FOLLOWUPS = 4
+AUDIT_ROUND_PASS = 3
+AUDIT_FAILED_ROUNDS = 2
+AUDIT_MAX_LABELS = 3
+AUDIT_SPACING_JITTER = (0, 1, 2, 1)
+AUDIT_MAX_PRESSES = 32
+AUDIT_FORBIDDEN_KEYS = frozenset({"enter", "return", "numpadenter", "escape", "esc"})
 
 
 RELOAD_CODES = ("reload", "relaunch")
@@ -275,21 +338,28 @@ class PlayLoop:
         self._wanted: PlanStep | Probe | None = None
         self._audit: _Tentative | None = None
         self._audit_start_s = 0.0
-        self._audit_evidence = False
+        self._audit_launch_s = 0.0
         self._audit_actions: dict[str, Action] = {}
         self._audit_tried: list[str] = []
-        self._audit_alive = 0
         self._audit_ticks = self._audit_active = 0
-        self._trial_window_active = False
-        self._audit_carry: tuple[_Tentative, tuple[Any, ...]] | None = None
+        self._audit_quiet_ticks = self._audit_quiet_active = self._audit_alive = 0
         self._audit_was_active = False
-        self._trial_void = False
-        self._trial: ExplorePlan | None = None
-        self._trial_label = ""
-        self._trial_good = 0
-        self._audit_bad = 0
-        self._audit_failed = False
-        self._trial_wanted: PlanStep | None = None
+        self._audit_attributed = False
+        self._audit_settled = -1
+        self._audit_checked = False
+        self._audit_fails = 0
+        self._audit_presses = 0
+        self._audit_since_unreliable = 10**6
+        self._audit_gap_left = 0
+        self._audit_quiet_log: list[bool] = []
+        self._audit_self_cells: set[int] = set()
+        self._audit_novel_log: list[bool] = []
+        self._audit_chain: list[Action] = []
+        self._audit_prev_thumb: list[float] | None = None
+        self._audit_carry: tuple[_Tentative, tuple[Any, ...]] | None = None
+        self._since_busy = 10**6
+        self._trial: ControlRound | None = None
+        self._trial_wanted: Probe | None = None
         self._unresponsive_page = False
         self._rescue_blocked = False
 
@@ -407,7 +477,6 @@ class PlayLoop:
         program_left = float(_get(obs, "program_left_s", 0.0) or 0.0)
         emergency = perception.scene_changed
         self._wanted = None
-        self._trial_wanted = None
         self._score_pending = None
         if should_skip(program_left, emergency):
             return dict(SKIP)
@@ -417,6 +486,8 @@ class PlayLoop:
             return self._launch_action()
         if self._trial is not None:
             return self._trial_action()
+        if self._audit_holding():
+            return dict(SKIP)
         if mode == Mode.EXPLORE:
             return self._explore_action()
         if mode == Mode.STUCK:
@@ -580,7 +651,6 @@ class PlayLoop:
             self._controllable_known = True
         elif result.verdict is Verdict.BAD and label not in self.memory.game.good_keys:
             self.memory.game.bad_keys.add(label)
-            self._audit_bad += 1
 
     def _on_ladder_exhausted(self, ladder: StuckLadder, info: Mapping[str, Any]) -> None:
         """Whole ladder tried without effect: re-read the goal card, note the cause and a prohibition, start a new round.
@@ -677,12 +747,24 @@ class PlayLoop:
         self._baseline_pending = True
         self._tentative = None
         if self._audit is not None:
-            tried = list(self._audit_tried)
-            if self._trial is not None and tried:
-                tried.pop()
             self._audit_carry = (
                 self._audit,
-                (self._now_s - self._audit_start_s, self._audit_alive, self._audit_active, self._audit_ticks, tried, self._audit_failed),
+                (
+                    self._now_s - self._audit_start_s,
+                    self._audit_ticks,
+                    self._audit_active,
+                    self._audit_quiet_ticks,
+                    self._audit_quiet_active,
+                    self._audit_alive,
+                    self._audit_fails,
+                    self._audit_presses,
+                    list(self._audit_tried),
+                    self._now_s,
+                    list(self._audit_quiet_log),
+                    set(self._audit_self_cells),
+                    list(self._audit_novel_log),
+                    [dict(a) for a in self._audit_chain],
+                ),
             )
         self._audit = None
         self._trial = None
@@ -744,7 +826,6 @@ class PlayLoop:
         self._explore_plan = ExplorePlan(untried)
         game = self.memory.game
         self._audit_actions = {}
-        self._audit_bad = 0
         if self._policy.verify and not was_replay:
             self._tentative = _Tentative(
                 action=dict(action),
@@ -784,27 +865,56 @@ class PlayLoop:
         tentative, self._tentative = self._tentative, None
         if tentative is not None:
             self._commit_launch(tentative.action)
-            self._begin_audit(tentative)
+            carry, self._audit_carry = self._audit_carry, None
+            fresh = carry is not None and self._now_s - carry[1][9] <= AUDIT_MAX_S
+            self._begin_audit(tentative, carry[1] if fresh else None, replay=False)
+            if fresh and carry[0].action:
+                self._audit_chain.append(dict(carry[0].action))
 
-    def _begin_audit(self, tentative: _Tentative, carried: tuple[Any, ...] | None = None) -> None:
-        """A launch was just verified: it stays provisional until a control answers repeatedly (see AUDIT_* above).
+    def _begin_audit(self, tentative: _Tentative, carried: tuple[Any, ...] | None = None, replay: bool = True) -> None:
+        """A launch was just verified: it stays provisional until the screen is shown not to move by itself (see AUDIT_*).
 
         `carried`: the audit was interrupted by a return to the menu before it concluded and this is the replay of that launch:
         the evidence and the time already spent count, so a screen that happens to look like the menu every few seconds cannot
-        keep restarting the audit."""
+        keep restarting the audit. A launch of the same page that was verified anew (`replay` False, within AUDIT_MAX_S of the
+        interruption) inherits the evidence (quiet statistics, failed rounds, presses) but starts its own clock: the screen that
+        returned to the menu look is the same one, and a carousel whose period is longer than one audit would otherwise be
+        audited from scratch again and again."""
         self._audit = tentative
         self._audit_start_s = self._now_s
+        self._audit_launch_s = tentative.started_s
         self._audit_tried = []
-        self._audit_alive = self._audit_active = self._audit_ticks = 0
+        self._audit_ticks = self._audit_active = 0
+        self._audit_quiet_ticks = self._audit_quiet_active = self._audit_alive = 0
         self._audit_was_active = False
-        self._trial_void = False
-        self._trial_window_active = False
-        self._audit_failed = False
+        self._audit_attributed = False
+        self._audit_settled = -1
+        self._audit_checked = False
+        self._audit_fails = 0
+        self._audit_presses = 0
+        self._audit_since_unreliable = 10**6
+        self._audit_gap_left = 0
+        self._audit_quiet_log = []
+        self._audit_self_cells = set()
+        self._audit_novel_log = []
+        self._audit_chain = []
+        self._audit_prev_thumb = None
         self._trial = None
         if carried is not None:
-            elapsed, self._audit_alive, self._audit_active, self._audit_ticks, tried, self._audit_failed = carried
-            self._audit_start_s = self._now_s - elapsed
+            elapsed, ticks, active, quiet_ticks, quiet_active, alive, fails, presses, tried, _, quiet_log, cells, novel, chain = carried
+            if replay:
+                self._audit_start_s = self._audit_launch_s = self._now_s - elapsed
+            else:
+                elapsed = 0.0
+            self._audit_ticks, self._audit_active = ticks, active
+            self._audit_quiet_ticks, self._audit_quiet_active, self._audit_alive = quiet_ticks, quiet_active, alive
+            self._audit_fails, self._audit_presses = fails, presses
             self._audit_tried = list(tried)
+            self._audit_quiet_log = list(quiet_log)
+            self._audit_self_cells = set(cells)
+            self._audit_novel_log = list(novel)
+            self._audit_chain = [dict(a) for a in chain]
+            self._audit_checked = self._audit_ticks >= AUDIT_MIN_TICKS and (elapsed >= AUDIT_TRIAL_S or not replay)
         if tentative.action:
             label = self._label(tentative.action)
             if label not in tentative.bad:
@@ -818,68 +928,205 @@ class PlayLoop:
             self._unresponsive_page = False
             self._rescue_blocked = False
 
-    def _audit_step(self, perception: Perception) -> None:
-        """Per tick while a verified launch is provisional: judge the control trial, start one, or withdraw the launch."""
-        if self._audit is None or self._in_menu or self._tentative is not None:
-            return
+    def _audit_holding(self) -> bool:
+        """The audit holds all input from AUDIT_TRIAL_S on (and between trial rounds) so that quiet ticks exist."""
+        return (
+            self._audit is not None
+            and not self._in_menu
+            and self._tentative is None
+            and self._now_s - self._audit_launch_s >= AUDIT_TRIAL_S - AUDIT_HOLD_LEAD_S
+            and self._audit_since_unreliable >= AUDIT_RELIABLE_TICKS
+            and self._audit_settled < AUDIT_PAGE_STATIC_TICKS
+        )
+
+    def _audit_observe_tick(self, perception: Perception, cells: frozenset[int] | None) -> tuple[bool, bool]:
+        """Count this tick; returns whether the screen is active and whether it moved on cells that never moved by themselves
+        (`cells`: the cells that changed this tick, None without a pair of thumbnails). Ticks explained by an input are never
+        self-motion; the cells of a quiet active tick join the screen's own cells, and whether such a tick brought a cell
+        that was not among them yet is logged as novelty."""
         reading = self._reading
-        if perception.reliable:
-            self._audit_ticks += 1
-            active = perception.frame_changed or (reading is not None and reading.active)
+        active = perception.frame_changed or (reading is not None and reading.active)
+        fresh = bool(active and cells and not cells <= self._audit_self_cells)
+        self._audit_ticks += 1
+        total = len(self._last_thumb) if self._last_thumb is not None else 0
+        cut = bool(cells) and len(cells) > AUDIT_PAGE_CUT_SHARE * total
+        if active:
+            self._audit_active += 1
+        attributed = self._since_busy <= AUDIT_ANSWER_TICKS or (active and self._audit_attributed)
+        self._audit_attributed = active and attributed
+        if not attributed:
+            self._audit_quiet_ticks += 1
+            self._audit_quiet_log.append(active)
+            del self._audit_quiet_log[:-AUDIT_QUIET_LOG]
+            self._audit_novel_log.append(fresh)
+            del self._audit_novel_log[:-AUDIT_QUIET_LOG]
             if active:
-                self._audit_active += 1
+                self._audit_quiet_active += 1
+                if cells and len(cells) <= AUDIT_SELF_CELL_SHARE * total:
+                    self._audit_self_cells |= cells
                 if not self._audit_was_active:
                     self._audit_alive += 1
-            self._audit_was_active = active
-        if self._trial is not None:
-            result = self._trial.observe(perception.difference, perception.reliable)
-            if perception.reliable and self._audit_was_active:
-                self._trial_window_active = True
-            if result is not None:
-                if self._trial_window_active and perception.reliable:
-                    self._trial_good += 1
-                self._trial_window_active = False
-            if not perception.reliable:
-                self._trial_void = True
-            if not self._trial.done:
-                return
-            void, self._trial_void = self._trial_void, False
-            beat_events = sum(1 for d in self._trial.beat_differences if d >= FRAME_CHANGE_THRESHOLD)
-            self._trial = None
-            if self._trial_good >= AUDIT_TRIAL_PASS and self._trial_good > beat_events + 1:
-                self._audit_clear(proven=True)
-                return
-            if self._trial_good <= AUDIT_TRIALS - AUDIT_TRIAL_PASS and not void:
-                self._audit_failed = True
-        elapsed = self._now_s - self._audit_start_s
-        untried = [label for label in self._audit_actions if label not in self._audit_tried]
-        if elapsed >= AUDIT_TRIAL_S and untried and len(self._audit_tried) < AUDIT_MAX_LABELS:
-            if not self._audit_judgeable():
-                self._audit_clear(proven=False)
-                return
-            label = untried[0]
-            self._audit_tried.append(label)
-            probe = Probe(label, dict(self._audit_actions[label]))
-            self._trial = ExplorePlan([probe] * AUDIT_TRIALS, max_probes=AUDIT_TRIALS)
-            self._trial_good = 0
+        if active and cut:
+            self._audit_settled = 0
+        elif active and not attributed:
+            self._audit_settled = -1
+        elif not active and self._audit_settled >= 0:
+            self._audit_settled += 1
+        self._audit_was_active = active
+        return active, fresh
+
+    def _audit_changed_cells(self, prev: list[float] | None) -> frozenset[int] | None:
+        """The thumbnail cells that changed by more than the scene tracker's cell floor since the previous tick."""
+        cur = self._last_thumb
+        if prev is None or cur is None or len(prev) != len(cur):
+            return None
+        limit = CELL_FLOOR * MAX_LEVEL
+        return frozenset(i for i, (a, b) in enumerate(zip(prev, cur)) if abs(a - b) > limit)
+
+    def _audit_step(self, perception: Perception) -> None:
+        """Per tick while a verified launch is provisional: count quiet ticks, run a control round, or withdraw the launch."""
+        if self._audit is None:
             return
-        if untried and len(self._audit_tried) < AUDIT_MAX_LABELS and elapsed < AUDIT_WINDOW_S:
+        prev, self._audit_prev_thumb = self._audit_prev_thumb, self._last_thumb
+        if self._in_menu or self._tentative is not None:
             return
-        if self._audit_tried:
-            conclusive = self._audit_failed
+        active = fresh = False
+        cells = None
+        if perception.reliable:
+            self._audit_since_unreliable += 1
+            cells = self._audit_changed_cells(prev)
+            active, fresh = self._audit_observe_tick(perception, cells)
         else:
-            conclusive = elapsed >= AUDIT_WINDOW_S and self._audit_bad >= AUDIT_BAD_PROBES
-        if not conclusive:
-            if self._audit_tried or elapsed >= AUDIT_WINDOW_S:
+            self._audit_since_unreliable = 0
+        elapsed = self._now_s - self._audit_start_s
+        if elapsed >= AUDIT_MAX_S:
+            self._audit_clear(proven=False)
+            return
+        if self._trial is not None:
+            self._trial.observe(active, perception.reliable and (cells is not None or not self._trial.footprint), fresh)
+            if self._trial.done:
+                self._finish_round()
+            return
+        if self._audit_gap_left > 0:
+            self._audit_gap_left -= 1
+        if self._now_s - self._audit_launch_s < AUDIT_TRIAL_S:
+            return
+        if not self._audit_checked and self._audit_ticks >= AUDIT_MIN_TICKS:
+            self._audit_checked = True
+            if self._audit_active > AUDIT_NEAR_CONSTANT_SHARE * self._audit_ticks:
                 self._audit_clear(proven=False)
-        elif self._audit_judgeable() and self._audit_alive >= AUDIT_BURSTS:
-            self._withdraw_launch()
-        elif elapsed >= AUDIT_WINDOW_S:
+                return
+        quiet = self._audit_quiet_ticks
+        if quiet >= AUDIT_MIN_QUIET_TICKS and self._audit_quiet_active > AUDIT_CONSTANT_SHARE * quiet:
+            self._audit_clear(proven=False)
+            return
+        if self._audit_checked and self._audit_judgeable():
+            if self._audit_fresh_gap():
+                self._start_round()
+        elif elapsed >= AUDIT_WINDOW_S or (self._audit_alive == 0 and quiet >= AUDIT_STATIC_TICKS):
             self._audit_clear(proven=False)
 
+    def _audit_fresh_gap(self) -> bool:
+        """The first round may start at once; a later one only after a quiet gap longer than any answer window, so that
+        nothing it sees belongs to the presses of the round before."""
+        return self._audit_gap_left <= 0
+
     def _audit_judgeable(self) -> bool:
-        """A press can only be told from the screen's own motion when the screen moves some of the time, not all of it."""
-        return 0 < self._audit_active <= AUDIT_CONSTANT_SHARE * self._audit_ticks
+        """A press can only be told from the screen's own motion when quiet ticks show it moving by itself in separate events,
+        and on some of those ticks, not on nearly all of them."""
+        quiet = self._audit_quiet_ticks
+        return (
+            quiet >= AUDIT_SHARE_TICKS
+            and self._audit_alive >= AUDIT_BURSTS
+            and 0 < self._audit_quiet_active <= AUDIT_CONSTANT_SHARE * quiet
+        )
+
+    def _audit_probes(self) -> list[Probe]:
+        """The controls the audit may press, best first (see AUDIT_*): none of Enter/Return/Escape, no click at the launch."""
+        tentative = self._audit
+        launch = self._label(tentative.action) if tentative is not None and tentative.action else ""
+        actions: dict[str, Action] = dict(self._audit_actions)
+        for probe in self._probes:
+            actions.setdefault(probe.label, dict(probe.action))
+        if launch.startswith("click@"):
+            actions.pop(launch, None)
+        bad = self.memory.game.bad_keys
+        order = {p.label: i for i, p in enumerate(self._probes)}
+        usable = [
+            label
+            for label, action in actions.items()
+            if label.lower() not in AUDIT_FORBIDDEN_KEYS
+            and str(action.get("key", "")).lower() not in AUDIT_FORBIDDEN_KEYS
+            and action.get("tool") in ("press_key", "click")
+        ]
+        usable.sort(key=lambda label: (label not in self._audit_actions or label in bad, order.get(label, len(order)), label))
+        return [Probe(label, dict(actions[label])) for label in usable[:AUDIT_MAX_LABELS]]
+
+    def _start_round(self) -> None:
+        probes = self._audit_probes()
+        quiet = self._audit_quiet_ticks
+        share = self._audit_quiet_active / quiet
+        null = max(1.0 - (1.0 - share) ** 3, self._audit_window_share())
+        trial = None
+        if null > AUDIT_BUSY_NULL and self._audit_self_cells and self._audit_prev_thumb is not None:
+            recent = self._audit_novel_log[-AUDIT_NOVEL_TICKS:]
+            novel_share = sum(recent) / max(1, len(recent))
+            novel_null = max(1.0 - (1.0 - novel_share) ** 3, self._audit_window_share(recent))
+            trial = self._make_round(probes, novel_null, True)
+        if trial is None:
+            trial = self._make_round(probes, null, False)
+        if not probes or trial is None or self._audit_presses + trial.followups + 1 > AUDIT_MAX_PRESSES:
+            self._audit_clear(proven=False)
+            return
+        self._trial = trial
+
+    def _make_round(self, probes: list[Probe], null: float, footprint: bool) -> ControlRound | None:
+        """A round for this null probability, or None when n presses cannot prove anything against it."""
+        busy = null > AUDIT_BUSY_NULL
+        followups = AUDIT_FOLLOWUPS
+        if busy:
+            room = int(math.ceil((PASS_MARGIN + 1.0) / max(1.0 - null, 1e-6)))
+            followups = min(AUDIT_FOLLOWUPS_MAX, max(AUDIT_FOLLOWUPS_BUSY, room))
+        if not probes:
+            return None
+        shift = self._audit_fails % len(probes)
+        trial = ControlRound(
+            probes[shift:] + probes[:shift],
+            followups=followups,
+            max_delay=AUDIT_TRIAL_DELAY_TICKS,
+            pass_hits=AUDIT_ROUND_PASS_BUSY if busy else AUDIT_ROUND_PASS,
+            spacing_jitter=AUDIT_SPACING_JITTER,
+            null_hit_prob=null,
+            event_rate=self._audit_alive / self._audit_quiet_ticks,
+            footprint=footprint,
+        )
+        return trial if trial.can_pass else None
+
+    def _audit_window_share(self, log: list[bool] | None = None) -> float:
+        """The measured share of quiet-tick windows (3 ticks wide, like a press's answer window) that show activity: a screen
+        whose activity is periodic fills more windows than independent ticks of the same share would."""
+        log = self._audit_quiet_log if log is None else log
+        windows = len(log) - 2
+        if windows <= 0:
+            return 0.0
+        return sum(1 for i in range(1, len(log) - 1) if log[i - 1] or log[i] or log[i + 1]) / windows
+
+    def _finish_round(self) -> None:
+        trial, self._trial = self._trial, None
+        if trial is None:
+            return
+        if trial.verdict == PASS:
+            self._audit_clear(proven=True)
+        elif trial.verdict != FAIL:
+            self._audit_clear(proven=False)
+        else:
+            self._audit_fails += 1
+            self._audit_gap_left = AUDIT_FRESH_QUIET_TICKS
+            if self._audit_fails >= AUDIT_FAILED_ROUNDS:
+                if self._audit_judgeable():
+                    self._withdraw_launch()
+                else:
+                    self._audit_clear(proven=False)
 
     def _withdraw_launch(self) -> None:
         """The verified launch never got an answer from a control: the screen moves by itself. Treat the launch as unverified.
@@ -899,6 +1146,12 @@ class PlayLoop:
         if label:
             game.bad_keys.add(label)
             self._failed_labels.add(label)
+        for earlier in self._audit_chain:
+            name = self._label(earlier)
+            game.bad_keys.add(name)
+            self._failed_labels.add(name)
+            if game.menu_exit_action is not None and self._label(game.menu_exit_action) == name:
+                game.menu_exit_action = None
         self._unresponsive_page = True
         self._rescue_blocked = True
         self._fail_attempt(False)
@@ -907,23 +1160,24 @@ class PlayLoop:
 
     def _trial_action(self) -> Action:
         trial = self._trial
-        step = trial.peek() if trial is not None else None
-        if step is None:
+        probe = trial.peek() if trial is not None else None
+        if probe is None:
             return dict(SKIP)
-        self._trial_wanted = step
-        return step.action
+        self._trial_wanted = probe
+        return dict(probe.action)
 
     def _commit_trial(self, action: Action) -> None:
         wanted, self._trial_wanted = self._trial_wanted, None
         trial = self._trial
         if wanted is None or trial is None:
             return
-        if wanted.kind == PROBE:
-            self._trial_window_active = False
-        if wanted.kind == PROBE and action.get("tool") != wanted.action.get("tool"):
+        if action.get("tool") != wanted.action.get("tool"):
             trial.drop()
-        else:
-            trial.commit(wanted)
+            return
+        trial.commit()
+        self._audit_presses += 1
+        if wanted.label not in self._audit_tried:
+            self._audit_tried.append(wanted.label)
 
     def _undo_tentative_exploration(self, tentative: _Tentative) -> None:
         """Forget what EXPLORE/STUCK concluded on a scene that turned out not to be the game."""
@@ -1162,6 +1416,7 @@ class PlayLoop:
 
         self._now_s = elapsed
         self._since_input += 1
+        self._since_busy = 0 if float(_get(obs, "program_left_s", 0.0) or 0.0) > 0.0 else self._since_busy + 1
         if self._attempt_age is not None:
             self._attempt_age += 1
         if self._in_menu and self._cooldown_left > 0:
@@ -1210,6 +1465,7 @@ class PlayLoop:
         self._commit_score(action)
         if action.get("tool") != "skip":
             self._since_input = 0
+            self._since_busy = 0
             self._last_input_labels = self._input_labels(action)
         if self.mode == Mode.START_MENU and action.get("tool") != "skip":
             self._pending_launch = dict(action)
