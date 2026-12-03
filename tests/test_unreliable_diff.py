@@ -19,7 +19,7 @@ from agent.launch import COOLDOWN_TICKS, MAX_ATTEMPTS_PER_BURST, SETTLE_TICKS
 from agent.perception import compare_frames, decode_thumbnail, frame_difference
 from agent.play_loop import PlayLoop
 from submission.agent import Agent
-from tests.jpeg_fixtures import JPEG_BRIGHT, JPEG_DARK
+from tests.jpeg_fixtures import JPEG_BRIGHT, JPEG_DARK, PROGRESSIVE_BRIGHT, PROGRESSIVE_DARK
 from tests.kit_mocks import make_observation, make_tools
 from tests.synthetic import Sim, flat, living_game, noisy
 
@@ -56,16 +56,28 @@ class ReliabilityFlagTest(unittest.TestCase):
         same = loop.perceive(obs(0.4, b"game"))
         self.assertEqual((same.difference, same.reliable), (0.0, False))
 
-    def test_no_pillow_flags_unreliable_even_for_real_jpeg_bytes(self):
+    def test_no_pillow_flags_unreliable_for_undecodable_jpeg_bytes(self):
         with mock.patch.object(perception, "Image", None):
-            self.assertIsNone(decode_thumbnail(JPEG_DARK))
+            self.assertIsNone(decode_thumbnail(PROGRESSIVE_DARK))
+            loop = PlayLoop()
+            loop.perceive(obs(0.0, PROGRESSIVE_DARK))
+            p = loop.perceive(obs(0.2, PROGRESSIVE_BRIGHT))
+            self.assertFalse(p.reliable)
+            self.assertEqual(p.difference_source, "bytes")
+            comparison = compare_frames(PROGRESSIVE_DARK, PROGRESSIVE_BRIGHT)
+            self.assertEqual((comparison.reliable, comparison.source), (False, "bytes"))
+
+    def test_no_pillow_decodes_baseline_jpeg_bytes_with_the_pure_decoder_and_flags_them_reliable(self):
+        with mock.patch.object(perception, "Image", None):
+            self.assertEqual(len(decode_thumbnail(JPEG_DARK)), 576)
             loop = PlayLoop()
             loop.perceive(obs(0.0, JPEG_DARK))
             p = loop.perceive(obs(0.2, JPEG_BRIGHT))
-            self.assertFalse(p.reliable)
-            self.assertEqual(p.difference_source, "bytes")
+            self.assertTrue(p.reliable)
+            self.assertEqual(p.difference_source, "thumbnail")
+            self.assertGreaterEqual(p.difference, perception.MENU_EXIT_DIFF)
             comparison = compare_frames(JPEG_DARK, JPEG_BRIGHT)
-            self.assertEqual((comparison.reliable, comparison.source), (False, "bytes"))
+            self.assertEqual((comparison.reliable, comparison.source), (True, "thumbnail"))
 
     def test_decoded_thumbnails_and_injected_functions_are_reliable(self):
         grids = {b"a": [0] * 576, b"b": [255] * 576}
@@ -83,19 +95,15 @@ class ReliabilityFlagTest(unittest.TestCase):
         self.assertEqual(frame_difference(b"x", b"x", decoder=lambda data: None), 0.0)
 
     def test_real_jpeg_fixtures_through_the_default_decode_hook(self):
-        """With Pillow the fixtures decode (reliable, large difference); without it they are unreliable bytes."""
+        """With Pillow or with the pure decoder (no Pillow) the fixtures decode: reliable, large difference."""
         loop = PlayLoop()
         loop.perceive(obs(0.0, JPEG_DARK))
         p = loop.perceive(obs(0.2, JPEG_BRIGHT))
-        if perception.Image is not None:
-            self.assertTrue(p.reliable)
-            self.assertEqual(p.difference_source, "thumbnail")
-            self.assertGreaterEqual(p.difference, perception.MENU_EXIT_DIFF)
-            still = loop.perceive(obs(0.4, JPEG_BRIGHT))
-            self.assertEqual((still.reliable, still.difference), (True, 0.0))
-        else:
-            self.assertFalse(p.reliable)
-            self.assertEqual(p.difference_source, "bytes")
+        self.assertTrue(p.reliable)
+        self.assertEqual(p.difference_source, "thumbnail")
+        self.assertGreaterEqual(p.difference, perception.MENU_EXIT_DIFF)
+        still = loop.perceive(obs(0.4, JPEG_BRIGHT))
+        self.assertEqual((still.reliable, still.difference), (True, 0.0))
 
 
 class MenuNeverExitsOnBytesTest(unittest.TestCase):

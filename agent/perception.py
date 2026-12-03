@@ -1,8 +1,12 @@
 """Stage 2 helper: tolerant frame differencing.
 
 `frame_difference` compares two screenshots as low-resolution grayscale thumbnails and returns the mean absolute
-pixel difference normalised to [0.0, 1.0]. Pillow is optional: without it (or when the bytes cannot be decoded, e.g.
-the fake bytes used in tests) `frame_difference` falls back to byte comparison, identical -> 0.0, different -> 1.0.
+pixel difference normalised to [0.0, 1.0]. Pillow is optional and is tried first; when it is missing or fails,
+`decode_thumbnail` falls back to the pure-stdlib JPEG decoder (agent/jpeg_thumb.py: luma DC levels plus the AC terms of the
+blocks a cell edge cuts; baseline/extended-sequential Huffman JPEG, which is what the kit sends), so a missing Pillow no
+longer makes real frames undecodable. Only when neither
+can decode the bytes (PNG without Pillow, progressive/corrupt JPEG, the fake bytes used in tests) `frame_difference` falls
+back to byte comparison, identical -> 0.0, different -> 1.0.
 
 Byte equality is not a measurement: `compare_frames` returns the same number together with a `reliable` flag and its
 `source` ("thumbnail" or "bytes"). The play loop (agent/play_loop.py) uses it so that an unreliable difference never confirms
@@ -25,6 +29,8 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Callable, Sequence
 
+from .jpeg_thumb import decode_jpeg_thumbnail
+
 try:  # optional: the no-Pillow path is the one that must always work
     from PIL import Image  # type: ignore[import-not-found]
 except Exception:  # pragma: no cover - depends on the environment
@@ -39,21 +45,52 @@ FRAME_CHANGE_THRESHOLD = 0.02
 # Bar a menu-exit change must reach (10%): above typical idle-menu animation, below a full scene switch.
 MENU_EXIT_DIFF = 0.10
 
+# The pure decoder is not cheap (tens of ms per large frame) and every tick compares two frames, so the last few results are
+# kept: (length, hash) -> (the exact bytes, thumbnail or None). The stored bytes are compared on a hit, so different bytes
+# with the same length (or even the same hash) can never be confused, and the size is bounded.
+PURE_CACHE_SIZE = 4
+_pure_cache: dict[tuple[int, int], tuple[bytes, tuple[int, ...] | None]] = {}
+
 # A decoder turns image bytes into a grayscale grid (rows of 0..255 numbers, or a flat sequence), or None if it cannot.
 Decoder = Callable[[Any], "Sequence[Any] | None"]
 
 
-def decode_thumbnail(data: Any) -> list[int] | None:
-    """Decode JPEG/PNG bytes to a flat THUMB_WIDTH x THUMB_HEIGHT grayscale list; None without Pillow or on failure."""
-    if Image is None or not isinstance(data, (bytes, bytearray)):
+def _pillow_thumbnail(data: bytes) -> list[int] | None:
+    if Image is None:
         return None
     try:
         resample = getattr(Image, "Resampling", Image).BOX
-        with Image.open(BytesIO(bytes(data))) as img:
+        with Image.open(BytesIO(data)) as img:
             thumb = img.convert("L").resize((THUMB_WIDTH, THUMB_HEIGHT), resample)
             return list(thumb.tobytes())
     except Exception:
         return None
+
+
+def _pure_thumbnail(data: bytes) -> list[int] | None:
+    """The stdlib JPEG decoder with a tiny exact-match cache (each call returns a fresh list)."""
+    key = (len(data), hash(data))
+    hit = _pure_cache.get(key)
+    if hit is not None and hit[0] == data:
+        return None if hit[1] is None else list(hit[1])
+    thumb = decode_jpeg_thumbnail(data)
+    if len(_pure_cache) >= PURE_CACHE_SIZE:
+        _pure_cache.pop(next(iter(_pure_cache)))
+    _pure_cache[key] = (data, None if thumb is None else tuple(thumb))
+    return thumb
+
+
+def decode_thumbnail(data: Any) -> list[int] | None:
+    """Decode JPEG/PNG bytes to a flat THUMB_WIDTH x THUMB_HEIGHT grayscale list.
+
+    Pillow first (byte-for-byte the historical path); when it is missing or fails, the pure-stdlib JPEG decoder
+    (`agent/jpeg_thumb.py`). None when neither can decode the bytes. Never raises.
+    """
+    if not isinstance(data, (bytes, bytearray)):
+        return None
+    data = bytes(data)
+    thumb = _pillow_thumbnail(data)
+    return thumb if thumb is not None else _pure_thumbnail(data)
 
 
 def _flatten(grid: Any) -> list[float] | None:

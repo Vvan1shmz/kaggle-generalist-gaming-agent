@@ -10,7 +10,7 @@ from agent.modes import Mode
 from agent.perception import MENU_EXIT_DIFF, frame_difference
 from agent.play_loop import PlayLoop
 from submission.agent import Action, Agent
-from tests.jpeg_fixtures import JPEG_BRIGHT, JPEG_DARK
+from tests.jpeg_fixtures import JPEG_BRIGHT, JPEG_DARK, PROGRESSIVE_BRIGHT, PROGRESSIVE_DARK
 from tests.kit_mocks import Observation, ToolSpec, check_official_action, make_info, make_observation, make_tools
 
 RELOAD = {"tool": "skip", "ok": True, "error": None, "dropped": [{"tool": None, "code": "reload", "reason": "page left"}]}
@@ -339,18 +339,31 @@ class JpegFrameTest(unittest.TestCase):
         self.assertEqual(frame_difference(JPEG_DARK, JPEG_DARK), 0.0)
         self.assertGreaterEqual(frame_difference(JPEG_DARK, JPEG_BRIGHT), MENU_EXIT_DIFF)
 
-    def test_without_pillow_decoding_falls_back_to_byte_comparison(self):
+    def test_without_pillow_undecodable_frames_fall_back_to_byte_comparison(self):
         with mock.patch.object(perception, "Image", None):
-            self.assertIsNone(perception.decode_thumbnail(JPEG_DARK))
-            self.assertEqual(frame_difference(JPEG_DARK, JPEG_DARK), 0.0)
-            self.assertEqual(frame_difference(JPEG_DARK, JPEG_BRIGHT), 1.0)
+            self.assertIsNone(perception.decode_thumbnail(PROGRESSIVE_DARK))
+            self.assertEqual(frame_difference(PROGRESSIVE_DARK, PROGRESSIVE_DARK), 0.0)
+            self.assertEqual(frame_difference(PROGRESSIVE_DARK, PROGRESSIVE_BRIGHT), 1.0)
             run = Run(agent=Agent(step_log_path=""))
-            for frame in (JPEG_DARK, JPEG_BRIGHT, JPEG_DARK, JPEG_BRIGHT, JPEG_DARK, JPEG_BRIGHT):
+            for frame in (PROGRESSIVE_DARK, PROGRESSIVE_BRIGHT) * 3:
                 action = run.step(image=frame)
                 check_official_action(self, action, run.width, run.height)
                 self.assertTrue(action.meta["legal"])
                 self.assertTrue(run.agent.loop._in_menu)
                 self.assertNotEqual(run.agent.loop.mode, Mode.EXPLORE)
+
+    def test_without_pillow_baseline_jpegs_are_decoded_by_the_pure_decoder(self):
+        with mock.patch.object(perception, "Image", None):
+            self.assertEqual(len(perception.decode_thumbnail(JPEG_DARK)), 32 * 18)
+            self.assertEqual(frame_difference(JPEG_DARK, JPEG_DARK), 0.0)
+            self.assertGreaterEqual(frame_difference(JPEG_DARK, JPEG_BRIGHT), MENU_EXIT_DIFF)
+            self.assertTrue(perception.compare_frames(JPEG_DARK, JPEG_BRIGHT).reliable)
+            run = Run(agent=Agent(step_log_path=""))
+            for frame in (JPEG_DARK, JPEG_BRIGHT) * 3:
+                action = run.step(image=frame)
+                check_official_action(self, action, run.width, run.height)
+                self.assertTrue(action.meta["legal"])
+                self.assertTrue(run.agent.loop._last_thumb is not None)
 
     def test_decoder_hook_replaces_pillow(self):
         def decoder(data):

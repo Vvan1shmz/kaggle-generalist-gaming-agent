@@ -182,7 +182,7 @@ def judge_probe(difference: float, noise: float) -> Verdict:
     * difference < FRAME_CHANGE_THRESHOLD while the noise is also below it -> BAD (no effect).
     * anything in between (a change that does not clearly beat the noise) -> INCONCLUSIVE.
 
-    Without Pillow differences are only 0.0 or 1.0 and the same rule works: 1.0 vs 0.0 is GOOD, 0.0 vs 0.0 is BAD,
+    For frames that cannot be decoded differences are only 0.0 or 1.0 and the same rule works: 1.0 vs 0.0 is GOOD, 0.0 vs 0.0 is BAD,
     a noisy control beat of 1.0 makes everything INCONCLUSIVE.
     """
     if noise >= FRAME_CHANGE_THRESHOLD:

@@ -23,14 +23,15 @@ The human reviews the final diff and the ALL GREEN proof instead of checking eve
   commands/loop.md        # /loop <task> orchestrator, max 5 cycles
 CLAUDE.md                 # stop rules (6 conditions), red lines, escalation protocol, short project context
 docs/play-loop-design.md  # approved play-loop design: the gate for builder work
-agent/                    # pure play-loop logic: modes, actions, launch (menu exit), explore (control probes + stuck ladder), perception (frame diff), scene (adaptive scene-change tracker), score (SCORE programs), memory tiers, review, PlayLoop
+agent/                    # pure play-loop logic: modes, actions, launch (menu exit), explore (control probes + stuck ladder), perception (frame diff), jpeg_thumb (pure-stdlib JPEG -> 32x18 thumbnail, no Pillow), scene (adaptive scene-change tracker), score (SCORE programs), memory tiers, review, PlayLoop
 agent/protocol_adapter.py # pure boundary adapter: tools list -> schemas, flat action dict -> (tool, params, legal) for the official Action
 agent/official_action.py  # local Action dataclass, used only when the kit (gga) cannot be imported (unit tests)
 submission/agent.py       # Kaggle entry point (Agent.step returns the official gga Action; never raises)
 submission/step_log.py    # optional per-step JSONL log (GGA_STEP_LOG=<file>), the only I/O, off by default
-tests/                    # unit tests + design-contract tests; kit_mocks.py mirrors the kit's Observation/ToolSpec/tools; synthetic.py = decoded-thumbnail scenarios
+tests/                    # unit tests + design-contract tests; kit_mocks.py mirrors the kit's Observation/ToolSpec/tools; synthetic.py = decoded-thumbnail scenarios; mini_jpeg.py = no-Pillow baseline JPEG writer; data/ = 8 real kit frames + golden Pillow thumbnails + progressive JPEGs
 scripts/check.sh          # the single aggregate check
 scripts/replay_frames.py  # open-loop replay of recorded frame directories through Agent (detection check, see below)
+scripts/bench_jpeg_thumb.py # timing and error table of the pure-stdlib JPEG decoder (real frames in tests/data, Pillow synthetic frames)
 scripts/smoke_4games.sh   # placeholder for the 4-game smoke (xvfb), exits non-zero until implemented
 Makefile                  # make check
 ```
@@ -155,10 +156,15 @@ re-reads the goal card, notes a death cause plus a prohibition and reports to th
   audited by the cycle-6 control audit (see the "Control audit" bullet in the limitations below for the rules, constants and
   costs). A *false* launch is withdrawn after about 100-120 ticks and the candidate list is walked once more: up to 416 (new
   images and 8 repeating images) non-menu ticks of 600 for 10-30 % blocks (see limitations).
-- **No-Pillow policy.** Undecodable thumbnails make the difference unreliable (`Perception.reliable = False`,
-  `difference_source = "bytes"`). An unreliable difference never confirms a menu exit, never judges a probe (INCONCLUSIVE),
-  never counts as a launch success and never moves the stall timer: the agent stays in START_MENU and tries the candidates in
-  order, slowly, with a cooldown. A pure-Python JPEG decoder is the real fix and is not done.
+- **No-Pillow policy (unchanged) and the pure-stdlib decoder (loop 7).** Frames that cannot be decoded make the difference
+  unreliable (`Perception.reliable = False`, `difference_source = "bytes"`). An unreliable difference never confirms a menu
+  exit, never judges a probe (INCONCLUSIVE), never counts as a launch success and never moves the stall timer: the agent
+  stays in START_MENU and tries the candidates in order, slowly, with a cooldown. What changed is *which* frames are
+  undecodable: Pillow is not in the kit's wheels, so `decode_thumbnail` now falls back, after Pillow, to
+  `agent/jpeg_thumb.py`, which decodes the kit's baseline JPEG frames to the same 32x18 grayscale thumbnail in pure stdlib
+  Python. Frames both decoders accept give a reliable pixel difference exactly as with Pillow; only progressive/corrupt JPEG,
+  other formats without Pillow and the injected `decoder` that returns None remain byte-equality frames (see "Pure-Python
+  JPEG decoder" below).
 - **Slower, verified launches.** One input per settle window (`SETTLE_TICKS`, 4 ticks = 0.8 s), candidates ordered text cues,
   generic keys (Space, Enter), generic clicks, Escape last; bursts of at most 8 attempts and 3 clicks, then a 10 s cooldown.
   A scene change is tentative until the new scene shows life (activity above its own noise) or control (a probe or ladder
@@ -173,6 +179,118 @@ re-reads the goal card, notes a death cause plus a prohibition and reports to th
   over all of them (only after the launch is verified: while it is not, more input only adds chance coincidences). The skip
   rule applies as before.
 
+### Pure-Python JPEG decoder (loop 7)
+
+`agent/jpeg_thumb.py` (`decode_jpeg_thumbnail(data) -> list[int] | None`, stdlib only, no I/O, deterministic) turns the kit's
+JPEG frames into the 576-value 32x18 grayscale thumbnail that `Image.open(...).convert("L").resize((32, 18), BOX)` gives.
+`agent/perception.py::decode_thumbnail` tries Pillow first (that path is untouched, byte for byte) and the pure decoder when
+Pillow is missing or fails; an injected `decoder` hook still wins over both.
+
+- **How.** Parse the markers (SOI, APPn/COM skipped, DQT, SOF0/SOF1 8-bit Huffman, DHT, DRI/RSTn, SOS), Huffman decode every
+  block of every component with 16-bit lookup tables (built once per DHT and cached, at most 12), skip the AC coefficients
+  (EOB, ZRL, 0xFF00 stuffing, restart markers) and keep the luma DC level of each 8x8 block (DC x quantiser / 8 + 128, DC
+  prediction undone). The block grid is then resampled to 32x18 with a port of Pillow's BOX coefficients (a pixel belongs to
+  the cell that contains its centre, blocks hanging over the image edge only count for the pixels that exist), then rounded
+  and clamped. The DC level is a block's mean, and the integral of every AC basis function over a whole 8x8 block is zero, so
+  a cell that contains whole blocks needs nothing else. **A cell edge that cuts a block needs more** (loop 7, cycle 2): at
+  640-class frames the thumbnail cell is 20x35 px, most blocks on the 31 + 17 cell boundaries are cut, and the block mean
+  would be given to the pixels on both sides of a hard edge (cycle 1: errors of 5 levels on average, up to 26, 25 of 42
+  scenario runs different from Pillow). For exactly those luma blocks (found from the geometry, no frame size or game is
+  special-cased: 23 % of the luma blocks at 1600x1000 and 1600x900, 36 % at 640x640, none at 256x144 where the cells are whole blocks, all at
+  tiny images) the decoder
+  also reads the value bits of the AC symbols (a second lookup table that keeps the symbol's size) and adds, per thumbnail
+  cell the block overlaps, the exact integral of the block's AC inverse DCT over the pixels of the intersection
+  (coefficient x dequantiser x per-axis sums of the DCT basis function, two multiplications per nonzero coefficient and
+  intersection, no IDCT, no pixel plane). A block that is cut by vertical edges only needs just its first-row coefficients
+  (the horizontal frequencies; the other basis functions integrate to zero over whole rows), one cut by horizontal edges only
+  its first column; the Huffman pass stops reading values after the last such coefficient. Blocks inside one cell, all
+  chroma blocks and blocks whose first AC symbol is EOB keep the cheap path. A full-plane decode with clamping per pixel is
+  deliberately not implemented; the residual against Pillow is that clamping (hard 1-px stripes), rounding and the chroma/colour conversion.
+- **Supported.** Baseline and extended-sequential (SOF0/SOF1) 8-bit Huffman JPEG, one interleaved scan, 1 component or 3
+  components (first = luma at full resolution; 4:2:0, 4:2:2, 4:4:0, 4:4:4, 4:1:1), restart intervals, 8/16-bit quantisation
+  tables, APPn/COM segments, up to 8192 px per side and 16 Mpx.
+- **None (never an exception, never garbage).** Progressive (SOF2) and any other SOF (lossless, hierarchical, arithmetic,
+  12-bit), 2- and 4-component images (CMYK/YCCK), RGB-coded JPEG (Adobe transform 0, ids R/G/B), several scans, PNG/GIF/other
+  formats, truncated or corrupt data (invalid Huffman code, coefficient overrun, missing restart intervals, scan shorter than
+  the image needs), missing DHT/DQT/SOF/SOS, zero or absurd dimensions (a header that promises more blocks than the bytes can
+  hold is rejected before anything is allocated: microseconds), non-bytes input. A JPEG that only lacks its EOI marker is
+  accepted.
+- **Policy for undecodable frames is unchanged.** `decode_thumbnail` returns None, `compare_frames` returns byte equality
+  flagged unreliable (`source = "bytes"`), and an unreliable difference never confirms a menu exit, never judges a probe and
+  never counts as a launch success (tests: `tests/test_unreliable_diff.py`, `tests/test_pure_jpeg_loop.py`).
+- **Cache.** The last `PURE_CACHE_SIZE` = 4 pure decodes (also failed ones) are kept in `perception._pure_cache`, keyed by
+  `(len, hash)` and verified by comparing the stored bytes, so `frame_difference` / `compare_frames` on the same frames decode
+  each frame once, different bytes with the same length (or even the same hash) are never confused, results are handed out as
+  copies, and the memory is bounded (4 frames). The play loop itself decodes each frame once per tick and keeps the previous
+  thumbnail.
+- **Accuracy vs Pillow** (`tests/test_jpeg_thumb.py`, golden Pillow thumbnails in `tests/data/golden_thumbnails.json`;
+  levels 0..255). Real kit frames (8 final screenshots, 3 sizes): max |error| of a thumbnail cell 1-2 (cycle 1: 2-10) and
+  mean |error| 0.003-0.11 (cycle 1: 0.03-0.62); the difference between two frames (mean |a-b| / 255) differs from the Pillow one by
+  at most 0.00065 over the 28 real pairs (cycle 1: 0.0006; same frame through both decoders: <= 0.0004), and the
+  moved/idle classification at `FRAME_CHANGE_THRESHOLD` (0.02) agrees for all pairs that are not within a factor 2 of it.
+  Hard-edged flat-cell grids (what the loop's synthetic scenes look like once encoded; q85 4:2:0 and a forward-DCT gray
+  writer; 6 random 32x18 grids each): decoder vs the grid levels, mean / max error, cycle 1 -> cycle 2:
+
+  | frame size (cell) | cycle 1 | cycle 2 |
+  |---|---|---|
+  | 640x630 (20x35 px) | 12.6 / 38 | 0.00 / 0 |
+  | 640x360 (20x20 px) | 14.6 / 41 | 0.00 / 0 |
+  | 640x640 (20x35.6 px) | 12.7 / 38 | 0.00 / 0 |
+  | 1600x900 (50x50 px) | 7.0 / 27 | 0.00 / 0 |
+  | 256x144 (8x8 px) | 0 / 0 | 0 / 0 |
+  | 33x17 (cells smaller than a pixel; Pillow itself is 8.8 / 223 off the grid) | 65 / 161 off the grid | 8.84 / 223 (= Pillow, 0.03 / 1 from it) |
+
+  In the play loop (the checker's D-grid and F4-grid scenarios rendered as q85 4:2:0 JPEGs, 42 runs each): at 640x630 the pure
+  decoder differed from Pillow in 25 of 42 runs in cycle 1 and in **0 of 42** now (6 of 24 clock scenarios withdrew with 208
+  Esc/Enter/click presses after verification; now 0 and 0, identical to Pillow and to the ideal grid except for the 2 of 42
+  runs where Pillow itself differs from the ideal grid); at 1600x900 9 of 42 differed in cycle 1 and **0 of 42** now.
+  Synthetic quality-85 JPEGs at the kit sizes (1600x1000, 1599x999, 1600x900, 640x640), decoder vs Pillow: flat 0, gradient <= 1
+  (mean 0.06), text/rectangles <= 1 (mean 0.07; cycle 1: 12), noise <= 1 (mean 0.05), 1-px black/white/red stripes (pathological:
+  Pillow clips every overshooting pixel, a linear decoder cannot) <= 4 (mean 3.2-3.7; the difference of such a stripe pair can be
+  off by up to 0.014). Restart markers, grayscale, 4:4:4, 4:2:2 and 4:2:0 behave alike. Images from `tests/mini_jpeg.py` (random AC
+  terms of any size, including coefficients far outside the pixel range) match an independent oracle (the box average of
+  the exact unclamped inverse DCT) to +-1 level at any sampling, restart interval, quantisation table and odd size, and tiny images
+  (every pixel its own cell, 33x17) follow Pillow: flat and gradients exactly, noise with mean 0.09, text with mean 2.1 (max 22; chroma
+  upsampling and clipping) where cycle 1 lost all detail (errors of 223 levels) below about 512x288.
+  Checker note (not in kit frames): 1-px lines and 1-bit dither patterns on saturated content reach 6-7 levels per cell against
+  Pillow for the same clipping reason.
+  **Known limit (L4).** The AC model is linear and does not clip: an adversarial 1-px black/white checkerboard pair
+  (brightness +12, 1600x1000) has a frame difference that is off by 0.0062 (cycle 1: 0.0065) and can flip the 0.02 class of that one
+  pair (natural-content pairs: worst 0.0032 over 800 pairs, cycle 1: 0.0031). The AC terms do not reduce it, because the error is
+  Pillow's clipping of every pixel (0 and 255 saturate, the extra brightness is partly clipped away), not a missing frequency.
+  `test_the_adversarial_one_pixel_checker_pair_is_a_known_limit` pins a bound of 0.005 for the local variant of that pair (measured 0.004).
+- **Cost** (one core of this 4-vCPU VM, Python 3.12, `scripts/bench_jpeg_thumb.py --frames <smoke-frame dirs> tests/data`,
+  warmed up, 21 runs per frame, over the 24 real `*-final.jpg` frames of three smoke runs and over synthetic quality-85
+  frames; median / p95 / max ms per decode; cycle 1 in brackets):
+
+  | frame class | median | p95 | max |
+  |---|---|---|---|
+  | real frames, all (24 frames: 6 KB - 455 KB) | 13.4 (10.4) | 90 (60) | 107 (65) |
+  | real, <= 200 KB (18 frames) | 12.3 (9.9) | 17.6 (13.6) | 23.1 (14.1) |
+  | real, > 200 KB (blarglike, 455 KB, 1600x1000) | 82 (60) | 100 (61) | 107 (65) |
+  | synthetic 1600x1000, without noise (flat, gradient, text) | 22.4 (14.8) | 38.8 (28.0) | 44.3 (28.7) |
+  | synthetic 1600x900, without noise | 18.4 (13.5) | 34.7 (26.8) | 41.3 (27.1) |
+  | synthetic 640x640, without noise | 8.2 (4.5) | 22.4 (15.5) | 29.2 (15.7) |
+  | synthetic 1600x1000, with white-noise frame (1.2 MB) | 34.2 (21.4) | 210 (170) | 222 (174) |
+  | synthetic 1600x900, with white-noise frame (1.1 MB) | 29.6 (20.4) | 192 (151) | 195 (152) |
+  | synthetic 640x640, with white-noise frame (300 KB) | 18.3 (10.0) | 64.5 (42.9) | 65.7 (43.0) |
+
+  **Not every kit frame is under 20 ms.** The 20 ms goal holds for the median (13 ms) and for 18 of the 24 real frames
+  (menus and flat colours 3-8 ms, the 35-65 KB game frames 8-17 ms), but not for the six 450 KB blarglike frames (78-92 ms; 60 ms
+  in cycle 1), not for the 131 KB asteroid_capitalist frame of the first smoke run (30 ms; 22 ms in cycle 1) and not for noise
+  (up to 220 ms). The AC model costs +29 % at the median of the real frames (10.4 -> 13.4 ms), +37 % on blarglike, +50 % on 1600-class synthetic frames
+  and +80 % on 640x640 ones (36 % of their blocks are cut and a 640x640 frame has few bytes per block); the cost is still the Huffman
+  pass, linear in the encoded size (about 5.5 MB/s). Per tick (`Agent.step` without
+  Pillow, distinct bytes every tick, decode + agent logic, median / p95 ms; cycle 1 median in brackets): asteroid_capitalist
+  (65 KB average) 14.3 / 46 (11.9), cavebots (61 KB) 15.3 / 29 (12.8), off_line (28 KB) 4.9 / 15 (4.0), blarglike (464 KB)
+  **81 / 92** (65): that is 2 % (off_line) to 40 % (blarglike) of the 200 ms decision grid; a CPU 2-3x slower than this VM would put blarglike-class
+  frames at 160-250 ms, i.e. at or over one tick (`step()` may take up to 90 s, long steps make the loop fall behind). The
+  first decode in a process also builds the Huffman tables (a few ms once; the second AC table is only built for frames that have cut blocks). A cheaper variant
+  does not exist: the Huffman symbols of every block (also chroma) must be parsed to find the next block and the luma DC
+  prediction chains through all blocks, so there is no early exit, no skipping and no sub-sampling of the frame; only the
+  whole-scan work can be made faster by lower-level means (not stdlib Python). Dropping the AC model (cycle 1) is the only
+  way back to 60 ms, at the price of the 640-class divergence from Pillow described above.
+
 ### Replaying recorded frames
 
 ```bash
@@ -185,16 +303,22 @@ that leaves START_MENU (`null` if never), mode histogram, skip count and ratio, 
 program is running, from the programs' durations), actions per tool, launch attempts and clicks, and whether START_MENU was
 re-entered. **Open-loop limit:** the recorded frames do not depend on what the agent does, so the replay cannot see the effect
 of its own inputs. It validates *detection* (is the scene change recognised, how much does the agent skip) on frames
-somebody else produced; it does not show that any input launches or plays a game. `--no-pillow` blocks the PIL import and
-must report `first_step_leaving_start_menu = null`.
+somebody else produced; it does not show that any input launches or plays a game. `--no-pillow` blocks the PIL import (the
+frames then go through the pure-stdlib decoder, which is the likely Kaggle path, and the summary should match the Pillow run:
+first step leaving START_MENU within about two steps). `--no-pure-jpeg` additionally
+switches that decoder off, so every frame is undecodable and `first_step_leaving_start_menu = null` is expected.
+`first_step_leaving_start_menu = null` is expected only for undecodable frames (progressive/corrupt JPEG, `--no-pure-jpeg`) or
+a menu that never changes.
 
 ### Honest limitations
 
 - Every perception constant is either a generic physical floor (jitter, minimum change that is visible on a 32x18 grid) or a
   documented timing constant (settle window, confirm ticks, cooldown); the criteria themselves are relative to the game's own
   noise. The numbers in the tests (change 0.02-0.07, noise 0-0.01) are sanity examples, not fitted values.
-- Without Pillow the menu is never left (by policy). The Kaggle image may not have Pillow: decide on a vendored wheel or a
-  pure-Python JPEG decoder.
+- Without Pillow the kit's baseline JPEG frames are decoded by `agent/jpeg_thumb.py` (luma DC plus the AC terms of the blocks a cell edge
+  cuts; 3-30 ms typical, about 80 ms for a 450 KB full-detail frame on this VM, see below), so the menu can be left. Frames that cannot be decoded (progressive or
+  corrupt JPEG, PNG without Pillow) never leave the menu (by policy). The loop-7 evidence is open loop: stills, real final
+  frames and synthetic sequences, no live run with the pure decoder yet.
 - A launch into a scene as active as the animated menu it left cannot be told apart from a game by life alone. An
   animation that only *starts at the first attempt* leaves no pre-attempt observation to compare with and can end
   **verified** (measured in the synthetic stress: a global pulse of 0.06 / 10 ticks or 0.02 / 12 ticks leaves the menu 5 ticks
@@ -375,8 +499,9 @@ must report `first_step_leaving_start_menu = null`.
 - Static games (puzzles that only change on input) may be reported unverified once and re-tried.
 - SCORE is deliberately minimal: it replays what worked, it does not know what scores. Player locating and goal extraction are
   still missing.
-- Under the no-Pillow policy, byte-differing fake frames never leave the menu; tests that need a menu exit inject a numeric
-  `difference_fn` (or a decoder) into `PlayLoop`.
+- Under the no-Pillow policy, byte-differing frames that cannot be decoded (the fake byte strings of the tests, progressive or
+  truncated JPEG) never leave the menu; tests that need a menu exit inject a numeric `difference_fn` (or a decoder) into
+  `PlayLoop`, or use baseline JPEG bytes.
 
 ## Next steps (not done)
 
@@ -384,8 +509,9 @@ must report `first_step_leaving_start_menu = null`.
   the real 4-game smoke script (`scripts/smoke_4games.sh`, needs the kit and xvfb), the goal-card extraction,
   player locating (heuristics first, VLM later), and a SCORE reward/stop policy beyond the minimal generic one.
 - Pillow availability: the kit's wheels do not include Pillow and it is not guaranteed on the Kaggle image. Frame differencing
-  (`agent/perception.py`) uses it when present and otherwise compares JPEG bytes, which is flagged unreliable and never leaves
-  the menu; decide whether to vendor a Pillow wheel or write a pure-Python JPEG decoder/comparison.
+  (`agent/perception.py`) uses Pillow when present and otherwise the pure-stdlib JPEG decoder (loop 7); only frames neither can
+  decode are compared as bytes (flagged unreliable, never leaves the menu). A live check of the pure decoder on the real kit
+  is still open.
 - START_MENU launch/replay is done with tolerant frame differencing and a sustained 2-tick menu exit, so animated menus are not mistaken for game start. Explore probing and stuck recovery are done (`agent/explore.py`).
 - Real 4-game smoke, then Kaggle packaging, both infra black box.
 

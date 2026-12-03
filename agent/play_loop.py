@@ -276,8 +276,9 @@ class PlayLoop:
         policy: LaunchPolicy | None = None,
     ) -> None:
         """`difference_fn` replaces the pixel measurement (an exact oracle: unit tests); `decoder` replaces the thumbnail
-        decoder (Pillow by default; the hook for tests and for a future pure-Python decoder). Without a decoder that works
-        the loop only has byte equality, which is flagged unreliable and never decides anything about the game."""
+        decoder (default: Pillow, then the pure-stdlib JPEG decoder of agent/jpeg_thumb.py; the hook for tests). When no
+        decoder works (progressive/corrupt JPEG, unknown format) the loop only has byte equality, which is flagged
+        unreliable and never decides anything about the game."""
         self._difference_fn = difference_fn
         self._decoder = decoder
         self._policy = policy or (LaunchPolicy.oracle() if difference_fn is not None else LaunchPolicy())

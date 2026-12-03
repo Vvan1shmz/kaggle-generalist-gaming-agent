@@ -195,14 +195,14 @@ class DirectoryAndCliTest(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, timeout=120, cwd=str(ROOT))
 
-    def test_cli_with_no_pillow_prints_one_json_line_per_directory_and_never_leaves_the_menu(self):
+    def test_cli_with_no_pillow_and_no_pure_decoder_prints_one_json_line_per_directory_and_never_leaves_the_menu(self):
         with tempfile.TemporaryDirectory() as tmp:
             a = self.make_dir(tmp, [JPEG_DARK, JPEG_BRIGHT] * 20)
             other = Path(tmp) / "second"
             other.mkdir()
             for i, data in enumerate([JPEG_BRIGHT, JPEG_DARK] * 10):
                 (other / f"g{i:03d}.jpg").write_bytes(data)
-            proc = self.run_cli(str(a), str(other), "--no-pillow")
+            proc = self.run_cli(str(a), str(other), "--no-pillow", "--no-pure-jpeg")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             lines = proc.stdout.strip().splitlines()
             self.assertEqual(len(lines), 2)

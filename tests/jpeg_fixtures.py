@@ -4,6 +4,7 @@ Generated once with Pillow; Pillow is NOT needed to use them.
 """
 
 import base64
+from pathlib import Path
 
 _DARK_B64 = (
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEP"
@@ -42,3 +43,10 @@ _BRIGHT_B64 = (
 
 JPEG_DARK = base64.b64decode(_DARK_B64)
 JPEG_BRIGHT = base64.b64decode(_BRIGHT_B64)
+
+# Two distinct 64x40 PROGRESSIVE (SOF2) JPEGs with the same content as JPEG_DARK / JPEG_BRIGHT: genuinely undecodable for the
+# agent's pure-stdlib decoder (which supports baseline / extended-sequential only), so they stand for "frames that cannot be
+# decoded" when Pillow is absent. Written once with Pillow (`save(..., progressive=True)`).
+_DATA = Path(__file__).resolve().parent / "data"
+PROGRESSIVE_DARK = (_DATA / "progressive_dark_64x40.jpg").read_bytes()
+PROGRESSIVE_BRIGHT = (_DATA / "progressive_bright_64x40.jpg").read_bytes()

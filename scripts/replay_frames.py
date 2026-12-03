@@ -2,7 +2,7 @@
 """Open-loop replay of recorded frames through `submission.agent.Agent`.
 
     python3 scripts/replay_frames.py DIR [DIR ...] [--width W --height H] [--controls TEXT] [--description TEXT]
-                                         [--no-pillow] [--step-s 0.2]
+                                         [--no-pillow] [--no-pure-jpeg] [--step-s 0.2]
     python3 scripts/replay_frames.py --self-test
 
 Each DIR holds JPEG (or PNG) frames, sorted by name (one frame per 200 ms decision tick). The frames are fed to a fresh
@@ -17,8 +17,12 @@ whether the inputs launch or play the game. Frames from a run where the game did
 tick the original agent's input landed, which is not necessarily where this agent's first attempt lands.
 
 The viewport is read from the first frame when Pillow is installed, otherwise from `--width/--height` (default 1600x900).
-`--no-pillow` blocks the PIL import before the agent is built: the agent then falls back to byte comparison, which it flags
-unreliable and never uses to leave the menu (expected summary: `first_step_leaving_start_menu = null`).
+`--no-pillow` blocks the PIL import before the agent is built: the agent then decodes the JPEG frames with its pure-stdlib
+decoder (agent/jpeg_thumb.py), which is the likely Kaggle path, and the summary should match the Pillow run (first step
+leaving START_MENU within about two steps). `--no-pure-jpeg` additionally switches that decoder off: the frames are then
+undecodable, the difference is byte equality, which the agent flags unreliable and never uses to leave the menu (expected
+summary: `first_step_leaving_start_menu = null`). `first_step_leaving_start_menu = null` is therefore expected only for
+frames the agent cannot decode (progressive/corrupt JPEG, or `--no-pillow --no-pure-jpeg`) or for a menu that never changes.
 
 Imports only `agent` and `submission` (plus optional Pillow); the summary function is pure and unit-tested.
 """
@@ -295,6 +299,21 @@ def write_synthetic_frames(directory: Path, menu_frames: int = 15, game_frames: 
         image.save(directory / f"frame_{i:04d}.jpg", quality=90)
 
 
+def self_test_run(frames_dir: Path, problems: list[str], *flags: str) -> dict[str, Any] | None:
+    proc = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), str(frames_dir), *flags, "--controls", "Press Space to start"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    print(proc.stdout.strip())
+    try:
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception:
+        problems.append(" ".join(flags) + " run produced no summary: " + proc.stderr.strip()[-200:])
+        return None
+
+
 def self_test() -> int:
     try:
         import PIL  # noqa: F401
@@ -314,20 +333,16 @@ def self_test() -> int:
             problems.append(f"menu left at step {first}, expected around the scene change at step 15")
         if summary["illegal_actions"]:
             problems.append("illegal actions")
-        proc = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), str(frames_dir), "--no-pillow", "--controls", "Press Space to start"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        print(proc.stdout.strip())
-        try:
-            blind = json.loads(proc.stdout.strip().splitlines()[-1])
-        except Exception:
-            blind = None
-            problems.append("--no-pillow run produced no summary: " + proc.stderr.strip()[-200:])
-        if blind is not None and blind["first_step_leaving_start_menu"] is not None:
-            problems.append("without Pillow the menu must not be left on byte differences")
+        blind = self_test_run(frames_dir, problems, "--no-pillow")
+        if blind is not None:
+            first_blind = blind["first_step_leaving_start_menu"]
+            if first_blind is None:
+                problems.append("without Pillow the pure JPEG decoder did not detect the synthetic scene change")
+            elif first is not None and abs(first_blind - first) > 2:
+                problems.append(f"without Pillow the menu was left at step {first_blind}, with Pillow at {first}")
+        undecodable = self_test_run(frames_dir, problems, "--no-pillow", "--no-pure-jpeg")
+        if undecodable is not None and undecodable["first_step_leaving_start_menu"] is not None:
+            problems.append("undecodable frames (no Pillow, no pure decoder) must not leave the menu on byte differences")
         for problem in problems:
             print("SELF-TEST FAILED: " + problem, file=sys.stderr)
         if not problems:
@@ -345,6 +360,13 @@ def block_pillow() -> None:
     sys.modules["PIL"] = None  # type: ignore[assignment]
 
 
+def block_pure_jpeg() -> None:
+    """Make the agent's pure-stdlib JPEG decoder report every frame as undecodable."""
+    import agent.perception as perception
+
+    perception.decode_jpeg_thumbnail = lambda data: None  # type: ignore[assignment]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Open-loop replay of frame directories through submission.agent.Agent.")
     parser.add_argument("directories", nargs="*", type=Path, help="directories of frames sorted by name")
@@ -352,11 +374,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--height", type=int, default=DEFAULT_HEIGHT)
     parser.add_argument("--controls", default="", help="info.controls text handed to the agent")
     parser.add_argument("--description", default="", help="info.description text handed to the agent")
-    parser.add_argument("--no-pillow", action="store_true", help="block the PIL import (byte comparison only)")
+    parser.add_argument("--no-pillow", action="store_true", help="block the PIL import (frames go through the pure-stdlib JPEG decoder)")
+    parser.add_argument(
+        "--no-pure-jpeg",
+        action="store_true",
+        help="also switch the pure-stdlib JPEG decoder off: frames are undecodable (byte comparison only, never leaves the menu)",
+    )
     parser.add_argument("--self-test", action="store_true", help="synthetic frames, needs Pillow")
     args = parser.parse_args(argv)
     if args.no_pillow:
         block_pillow()
+    if args.no_pure_jpeg:
+        block_pure_jpeg()
     if args.self_test:
         return self_test()
     if not args.directories:
