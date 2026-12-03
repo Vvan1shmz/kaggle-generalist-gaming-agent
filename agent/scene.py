@@ -168,6 +168,16 @@ FAR_WINDOW = 6
 MASK_MATCH = 0.8
 MASK_MEMORY = 8
 
+# A textured game surface (a maze, board, map or detailed HUD-backed scene) has changes on both axes and neighbouring
+# cells that covary; a transition/error card or sparse menu copy has too few edges, and random/noisy animation has no
+# spatial coherence. These are physical image-structure limits, not a layout of any particular game.
+GRID_WIDTH = 32
+GRID_HEIGHT = 18
+SURFACE_EDGE_STEP = 8.0
+SURFACE_MIN_EDGE_SHARE = 0.08
+SURFACE_MIN_COHERENCE = 0.25
+SURFACE_MIN_STDDEV = 4.0
+
 _MAD_SCALE = 1.4826
 
 
@@ -216,6 +226,40 @@ def grid_extent(a: Sequence[float], b: Sequence[float], tolerance: float) -> flo
     return sum(1 for x, y in zip(a, b) if abs(x - y) > limit) / len(a)
 
 
+def is_coherent_surface(grid: Sequence[float]) -> bool:
+    """Whether a thumbnail is a dense, spatially coherent surface rather than a sparse text/status page.
+
+    This only describes image structure. It says nothing about the game: a maze, map, board and a textured HUD-backed
+    gameplay screen all qualify; a blank page, a card with a few lines of text and independent pixel noise do not.
+    """
+    if len(grid) != GRID_WIDTH * GRID_HEIGHT:
+        return False
+    mean = sum(grid) / len(grid)
+    stddev = math.sqrt(sum((value - mean) ** 2 for value in grid) / len(grid))
+    if stddev < SURFACE_MIN_STDDEV:
+        return False
+
+    def axis(dx: int, dy: int) -> tuple[float, float]:
+        pairs = [
+            (grid[y * GRID_WIDTH + x], grid[(y + dy) * GRID_WIDTH + x + dx])
+            for y in range(GRID_HEIGHT - dy)
+            for x in range(GRID_WIDTH - dx)
+        ]
+        edge_share = sum(abs(a - b) > SURFACE_EDGE_STEP for a, b in pairs) / len(pairs)
+        covariance = sum((a - mean) * (b - mean) for a, b in pairs) / len(pairs)
+        coherence = covariance / (stddev * stddev)
+        return edge_share, coherence
+
+    edge_x, coherent_x = axis(1, 0)
+    edge_y, coherent_y = axis(0, 1)
+    return (
+        edge_x >= SURFACE_MIN_EDGE_SHARE
+        and edge_y >= SURFACE_MIN_EDGE_SHARE
+        and coherent_x >= SURFACE_MIN_COHERENCE
+        and coherent_y >= SURFACE_MIN_COHERENCE
+    )
+
+
 @dataclass
 class SceneNoise:
     """Idle noise of the current scene: mean-difference level, spread level, and typical (median) values."""
@@ -249,6 +293,7 @@ class SceneReading:
     cut_start: bool = False
     far_streak: int = 0
     far_alive: int = 0
+    coherent_surface: bool = False
 
 
 class SceneTracker:
@@ -615,6 +660,7 @@ class SceneTracker:
         reading = SceneReading()
         prev, self._last = self._last, cur
         self._t += 1
+        reading.coherent_surface = is_coherent_surface(cur)
         known = self.noise
         reading.ready = known is not None
         noise = known if known is not None else SceneNoise()

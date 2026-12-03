@@ -658,12 +658,20 @@ class PlayLoop:
 
         With a launch still tentative this is the end of its verification window (EXPLORE plus the first ladder round
         without a change or a good key): the launch is unverified. After a verified launch, a ladder round that ends on a
-        screen that never moved is treated as a return to the menu (bounded by MAX_STATIC_RETURNS per game).
+        screen that never moved is treated as a return to the menu (bounded by MAX_STATIC_RETURNS per game), unless the page
+        is a dense, spatially coherent game surface far from the menu baseline (a static maze, map or board).
         """
         if self._tentative is not None:
             self._unverified_launch()
             return
-        if self._verified_launch and self._last_thumb is not None and self._static_returns < MAX_STATIC_RETURNS:
+        reading = self._reading
+        surface = reading is not None and reading.coherent_surface and reading.far_streak >= RETURN_CONFIRM_TICKS
+        if (
+            self._verified_launch
+            and self._last_thumb is not None
+            and self._static_returns < MAX_STATIC_RETURNS
+            and not surface
+        ):
             self._static_return_due = True
         tried = list(ladder.tried)
         if tried:
