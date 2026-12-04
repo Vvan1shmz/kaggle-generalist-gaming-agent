@@ -78,6 +78,10 @@ MAX_HOLD_TICKS = IDLE_MAX_TICKS
 SPONTANEOUS_CUTS_ALONE = 2
 SINGLE_HIT_HOLD_TICKS = MAX_HOLD_TICKS
 MAX_STATIC_RETURNS = 3
+# A coherent surface can suppress the static-return fallback for this many exhausted ladder rounds per game. It is a
+# bounded benefit for static gameplay (a maze/board) and cannot turn a textured Settings/Credits/illustration page into an
+# unbounded STUCK episode; after the cap the old static-return route runs unchanged.
+MAX_COHERENT_SURFACE_EXEMPTIONS = 2
 # RETURN_CONFIRM_TICKS: ticks near the pre-launch frame before a verified game counts as back at the menu. MENU_EXIT_CONFIRM_TICKS
 # is the other direction and stays 2; a menu look-alike frame that lasts one or two ticks (a pause card, a flash, one blend
 # frame on the way to the menu) must not flip the state.
@@ -301,6 +305,7 @@ class PlayLoop:
         self._tentative: _Tentative | None = None
         self._verified_launch = False
         self._static_returns = 0
+        self._coherent_surface_exemptions = 0
         self._static_return_due = False
         self._score: ScorePolicy | None = None
         self._score_pending: tuple[Action, Any] | None = None
@@ -658,13 +663,21 @@ class PlayLoop:
 
         With a launch still tentative this is the end of its verification window (EXPLORE plus the first ladder round
         without a change or a good key): the launch is unverified. After a verified launch, a ladder round that ends on a
-        screen that never moved is treated as a return to the menu (bounded by MAX_STATIC_RETURNS per game).
+        screen that never moved is treated as a return to the menu (bounded by MAX_STATIC_RETURNS per game). A dense,
+        spatially coherent game surface far from the menu baseline (a static maze, map or board) may suppress that fallback
+        for at most MAX_COHERENT_SURFACE_EXEMPTIONS rounds per game; after that the original static-return route runs.
         """
         if self._tentative is not None:
             self._unverified_launch()
             return
+        reading = self._reading
+        surface = reading is not None and reading.coherent_surface and reading.far_streak >= RETURN_CONFIRM_TICKS
         if self._verified_launch and self._last_thumb is not None and self._static_returns < MAX_STATIC_RETURNS:
-            self._static_return_due = True
+            exempt = surface and self._coherent_surface_exemptions < MAX_COHERENT_SURFACE_EXEMPTIONS
+            if exempt:
+                self._coherent_surface_exemptions += 1
+            else:
+                self._static_return_due = True
         tried = list(ladder.tried)
         if tried:
             self._ladder_round += 1
@@ -1407,6 +1420,7 @@ class PlayLoop:
             self._last_attempt = None
             self._last_attempt_replay = False
             self._static_returns = 0
+            self._coherent_surface_exemptions = 0
             self._enter_menu()
             self._game_started_s = elapsed
             self._stalled_s = 0.0
