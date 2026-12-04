@@ -4,12 +4,27 @@ The scenarios are synthetic and game-agnostic: a dense maze/board-like texture a
 single distinction used by the static-return fallback, not any game layout or name.
 """
 
+import json
+import math
 import random
 import unittest
+from pathlib import Path
 
+from agent.jpeg_thumb import decode_jpeg_thumbnail
 from agent.play_loop import MAX_COHERENT_SURFACE_EXEMPTIONS, Mode
-from agent.scene import is_coherent_surface
+from agent.scene import (
+    GRID_HEIGHT,
+    GRID_WIDTH,
+    SURFACE_EDGE_STEP,
+    SURFACE_MIN_COHERENCE,
+    SURFACE_MIN_EDGE_SHARE,
+    SURFACE_MIN_STDDEV,
+    is_coherent_surface,
+)
 from tests.synthetic import H, W, Sim, flat, living_game, noisy, pattern, rect
+
+DATA = Path(__file__).resolve().parent / "data"
+GOLDEN = json.loads((DATA / "golden_thumbnails.json").read_text())["frames"]
 
 
 def textured_surface() -> list[float]:
@@ -44,6 +59,68 @@ def fine_checkerboard() -> list[float]:
     return [20.0 if (x + y) % 2 else 220.0 for y in range(H) for x in range(W)]
 
 
+def striped_edge_page(period: int, horizontal_period: int = 9) -> list[float]:
+    """Isolated bright columns plus isolated bright rows: edge share is controlled mostly by `period`."""
+    return [
+        float(
+            100
+            + (55 if x % period == 0 else 0)
+            + (40 if y % horizontal_period == 0 else 0)
+        )
+        for y in range(GRID_HEIGHT)
+        for x in range(GRID_WIDTH)
+    ]
+
+
+def coherent_checker_mix(checker_amplitude: float) -> list[float]:
+    """Low-frequency blocks plus a fine checker term; the latter tunes spatial coherence."""
+    return [
+        float(
+            120
+            + (45 if (x // 4 + y // 3) % 2 == 0 else -45)
+            + (checker_amplitude if (x + y) % 2 == 0 else -checker_amplitude)
+        )
+        for y in range(GRID_HEIGHT)
+        for x in range(GRID_WIDTH)
+    ]
+
+
+def smooth_bilinear_gradient() -> list[float]:
+    return [
+        float(20 + 100 * x / (GRID_WIDTH - 1) + 115 * y / (GRID_HEIGHT - 1))
+        for y in range(GRID_HEIGHT)
+        for x in range(GRID_WIDTH)
+    ]
+
+
+def smooth_radial_gradient() -> list[float]:
+    radius = math.hypot(GRID_WIDTH / 2, GRID_HEIGHT / 2)
+    return [
+        float(20 + 215 * min(1.0, math.hypot(x - GRID_WIDTH / 2, y - GRID_HEIGHT / 2) / radius))
+        for y in range(GRID_HEIGHT)
+        for x in range(GRID_WIDTH)
+    ]
+
+
+def surface_metrics(grid):
+    mean = sum(grid) / len(grid)
+    stddev = math.sqrt(sum((value - mean) ** 2 for value in grid) / len(grid))
+
+    def axis(dx: int, dy: int):
+        pairs = [
+            (grid[y * GRID_WIDTH + x], grid[(y + dy) * GRID_WIDTH + x + dx])
+            for y in range(GRID_HEIGHT - dy)
+            for x in range(GRID_WIDTH - dx)
+        ]
+        edge_share = sum(abs(a - b) > SURFACE_EDGE_STEP for a, b in pairs) / len(pairs)
+        covariance = sum((a - mean) * (b - mean) for a, b in pairs) / len(pairs)
+        return edge_share, covariance / (stddev * stddev)
+
+    edge_x, coherent_x = axis(1, 0)
+    edge_y, coherent_y = axis(0, 1)
+    return stddev, edge_x, edge_y, coherent_x, coherent_y
+
+
 def static_page_scene(page, start: int):
     rng = random.Random(13)
     menu = flat(40)
@@ -57,6 +134,61 @@ def static_page_scene(page, start: int):
         return living_game(i, rng, base=menu, shift=0.05)
 
     return Sim(scene)
+
+
+class RealFrameSurfaceClassificationTest(unittest.TestCase):
+    def test_real_frames_keep_the_calibrated_classification_with_both_thumbnail_sources(self):
+        expected = {
+            "cavebots-pil-final.jpg": False,
+            "cavebots-nopil-final.jpg": False,
+            "blarglike-pil-final.jpg": True,
+            "blarglike-nopil-final.jpg": True,
+            "off_line-pil-final.jpg": True,
+            "off_line-nopil-final.jpg": True,
+        }
+        for name, wanted in expected.items():
+            with self.subTest(frame=name):
+                self.assertEqual(is_coherent_surface(GOLDEN[name]["thumbnail"]), wanted)
+                self.assertEqual(is_coherent_surface(decode_jpeg_thumbnail((DATA / name).read_bytes())), wanted)
+
+
+class SurfaceBoundaryTest(unittest.TestCase):
+    def test_edge_share_threshold_flips_the_classification_near_its_boundary(self):
+        below = surface_metrics(striped_edge_page(31))
+        above = surface_metrics(striped_edge_page(20))
+        self.assertLess(below[1], SURFACE_MIN_EDGE_SHARE)
+        self.assertGreater(above[1], SURFACE_MIN_EDGE_SHARE)
+        for metrics in (below, above):
+            self.assertGreaterEqual(metrics[0], SURFACE_MIN_STDDEV)
+            self.assertGreaterEqual(metrics[2], SURFACE_MIN_EDGE_SHARE)
+            self.assertGreaterEqual(metrics[3], SURFACE_MIN_COHERENCE)
+            self.assertGreaterEqual(metrics[4], SURFACE_MIN_COHERENCE)
+        self.assertFalse(is_coherent_surface(striped_edge_page(31)))
+        self.assertTrue(is_coherent_surface(striped_edge_page(20)))
+
+    def test_coherence_threshold_flips_the_classification_near_its_boundary(self):
+        above = surface_metrics(coherent_checker_mix(15))
+        below = surface_metrics(coherent_checker_mix(20))
+        self.assertGreater(above[4], SURFACE_MIN_COHERENCE)
+        self.assertLess(below[4], SURFACE_MIN_COHERENCE)
+        for metrics in (above, below):
+            self.assertGreaterEqual(metrics[0], SURFACE_MIN_STDDEV)
+            self.assertGreaterEqual(metrics[1], SURFACE_MIN_EDGE_SHARE)
+            self.assertGreaterEqual(metrics[2], SURFACE_MIN_EDGE_SHARE)
+            self.assertGreaterEqual(metrics[3], SURFACE_MIN_COHERENCE)
+        self.assertTrue(is_coherent_surface(coherent_checker_mix(15)))
+        self.assertFalse(is_coherent_surface(coherent_checker_mix(20)))
+
+    def test_smooth_gradients_bound_the_heuristic(self):
+        bilinear = surface_metrics(smooth_bilinear_gradient())
+        radial = surface_metrics(smooth_radial_gradient())
+        self.assertLess(bilinear[1], SURFACE_MIN_EDGE_SHARE)
+        self.assertFalse(is_coherent_surface(smooth_bilinear_gradient()))
+        # A radial gradient has strong changes on both axes and therefore passes the structural test. This is documented
+        # as a known limitation; the per-game exemption cap keeps the resulting STUCK episode bounded.
+        self.assertGreaterEqual(radial[1], SURFACE_MIN_EDGE_SHARE)
+        self.assertGreaterEqual(radial[2], SURFACE_MIN_EDGE_SHARE)
+        self.assertTrue(is_coherent_surface(smooth_radial_gradient()))
 
 
 class CoherentSurfaceTest(unittest.TestCase):

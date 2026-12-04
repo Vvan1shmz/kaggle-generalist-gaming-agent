@@ -107,6 +107,10 @@ Floors are generic physical limits, not tuning to a game:
 * `DIST_FLOOR` (0.01) = 5 x `JITTER_FLOOR`: the smallest mean change ever called a scene change.
 * `CELL_FLOOR` (0.04, about 10 grey levels of a 40x40 pixel block average) and `EXTENT_FLOOR` (0.01 of the cells, 6 of
   576): the smallest per-cell change and the smallest spread that count as a spatial change.
+
+`coherent_surface` only describes image structure (a textured surface versus a sparse page); it is not a game
+classification. The play loop bounds its effect with `MAX_COHERENT_SURFACE_EXEMPTIONS`, so a mistaken surface can delay
+the static-return fallback for at most that many exhausted ladder rounds.
 """
 
 from __future__ import annotations
