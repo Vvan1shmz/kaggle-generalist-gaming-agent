@@ -64,6 +64,17 @@ make check        # = bash scripts/check.sh
 
 Python 3.10+ standard library only; no GPU, browser, or network needed for `make check`.
 
+### Kaggle single-file bundle
+
+```bash
+python3 scripts/pack_kaggle_agent.py
+# writes dist/agent.py
+```
+
+The generated file embeds `agent/` and the submission entry under a private `_gga_impl` package, so copying only that file
+to `/kaggle/working/agent.py` is sufficient. It prefers `gga.protocol.Action` when the kit provides it and falls back to
+the repository's compatible `Action` otherwise. `dist/` is gitignored and the bundle must be regenerated from source.
+
 ### The 4-game smoke (later, infra black box)
 
 `scripts/smoke_4games.sh` documents the intended run: headed Chromium under `xvfb-run -a` with llvmpipe
