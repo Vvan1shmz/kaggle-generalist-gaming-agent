@@ -77,6 +77,13 @@ ANIMATED_CONTROL_HITS = 2
 MAX_HOLD_TICKS = IDLE_MAX_TICKS
 SPONTANEOUS_CUTS_ALONE = 2
 SINGLE_HIT_HOLD_TICKS = MAX_HOLD_TICKS
+# A page opened by a click is often a Settings/Credits/help surface that answers once to a navigation key and then stays.
+# Such a click launch needs this many distinct controls before it can be verified; the single-hit hold used by keyboard
+# launches does not apply.
+CLICK_LAUNCH_CONTROL_HITS = 2
+# A single click-page response can only be supporting evidence when the page is already showing life; a static settings page
+# has control hits but no ongoing activity.
+CLICK_LAUNCH_SUPPORT_HITS = 2
 MAX_STATIC_RETURNS = 3
 # A coherent surface can suppress the static-return fallback for this many exhausted ladder rounds per game. It is a
 # bounded benefit for static gameplay (a maze/board) and cannot turn a textured Settings/Credits/illustration page into an
@@ -630,7 +637,11 @@ class PlayLoop:
         if tentative.ticks < tentative.hold_ticks or not tentative.hits:
             return
         strong = any(not cutlike for cutlike in tentative.hits.values())
-        if tentative.animated:
+        if tentative.action.get("tool") == "click":
+            credited = len(tentative.hits) >= CLICK_LAUNCH_CONTROL_HITS or (
+                bool(tentative.hits) and tentative.active >= CLICK_LAUNCH_SUPPORT_HITS
+            )
+        elif tentative.animated:
             credited = len(tentative.hits) >= ANIMATED_CONTROL_HITS
         else:
             credited = strong or len(tentative.hits) >= ANIMATED_CONTROL_HITS
