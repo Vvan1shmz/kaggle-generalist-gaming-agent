@@ -992,7 +992,10 @@ class PlayLoop:
                 if not self._audit_was_active:
                     self._audit_alive += 1
         if active and cut:
-            self._audit_settled = 0
+            # A secondary page may auto-advance whole slides forever. Start a quiet window only after a released/ambient
+            # re-lock state; a cut in the middle of a current settle or after release must not restart it.
+            if self._audit_settled < 0:
+                self._audit_settled = 0
         elif active and not attributed:
             self._audit_settled = -1
         elif not active and self._audit_settled >= 0:
