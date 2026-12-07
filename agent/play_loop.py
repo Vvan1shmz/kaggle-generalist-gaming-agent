@@ -359,7 +359,6 @@ class PlayLoop:
         self._audit_was_active = False
         self._audit_attributed = False
         self._audit_settled = -1
-        self._audit_page_cut_seen = False
         self._audit_checked = False
         self._audit_fails = 0
         self._audit_presses = 0
@@ -790,7 +789,6 @@ class PlayLoop:
                     set(self._audit_self_cells),
                     list(self._audit_novel_log),
                     [dict(a) for a in self._audit_chain],
-                    self._audit_page_cut_seen,
                 ),
             )
         self._audit = None
@@ -916,7 +914,6 @@ class PlayLoop:
         self._audit_was_active = False
         self._audit_attributed = False
         self._audit_settled = -1
-        self._audit_page_cut_seen = False
         self._audit_checked = False
         self._audit_fails = 0
         self._audit_presses = 0
@@ -929,9 +926,7 @@ class PlayLoop:
         self._audit_prev_thumb = None
         self._trial = None
         if carried is not None:
-            values = list(carried)
-            elapsed, ticks, active, quiet_ticks, quiet_active, alive, fails, presses, tried, _, quiet_log, cells, novel, chain = values[:14]
-            self._audit_page_cut_seen = bool(values[14]) if len(values) > 14 else False
+            elapsed, ticks, active, quiet_ticks, quiet_active, alive, fails, presses, tried, _, quiet_log, cells, novel, chain = carried
             if replay:
                 self._audit_start_s = self._audit_launch_s = self._now_s - elapsed
             else:
@@ -997,10 +992,9 @@ class PlayLoop:
                 if not self._audit_was_active:
                     self._audit_alive += 1
         if active and cut:
-            # A secondary page may auto-advance whole slides forever. The first full-page cut of an audit may release the
-            # input hold after a settled page; later cuts must not restart that quiet window or the audit never runs.
-            if not self._audit_page_cut_seen:
-                self._audit_page_cut_seen = True
+            # A secondary page may auto-advance whole slides forever. Start a quiet window only after a released/ambient
+            # re-lock state; a cut in the middle of a current settle or after release must not restart it.
+            if self._audit_settled < 0:
                 self._audit_settled = 0
         elif active and not attributed:
             self._audit_settled = -1
