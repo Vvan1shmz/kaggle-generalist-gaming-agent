@@ -24,7 +24,7 @@ from .explore import (
     build_stuck_attempts,
     parse_control_probe_items,
 )
-from .launch import IDLE_MAX_TICKS, SETTLE_TICKS, LaunchPlan, LaunchPolicy, launch_label, ordered_launch_candidates
+from .launch import BACK_KEY, IDLE_MAX_TICKS, SETTLE_TICKS, LaunchPlan, LaunchPolicy, launch_label, ordered_launch_candidates
 from .memory import Memory
 from .modes import Mode, ModeSignals, decide_mode
 from .perception import (
@@ -97,6 +97,10 @@ RETURN_CONFIRM_TICKS = 3
 # static-frame jitter of the pre-launch menu baseline. Before that first leave the existing adaptive near_reference rule is
 # unchanged; this gate prevents a slightly different secondary page from restarting the full launch cycle.
 POST_LEAVE_MENU_DISTANCE = 2 * JITTER_FLOOR
+# A frame in the exact menu band is strong enough for a remembered relaunch; the middle band is a secondary surface and uses
+# one back action instead of the first-boot Space/Enter/click policy.
+POST_LEAVE_EXACT_MENU_DISTANCE = 1.25 * JITTER_FLOOR
+POST_LEAVE_ESCAPE_COOLDOWN_TICKS = 10
 # RESCUE_TICKS: a scene that stays far from the verified menu baseline for this many ticks (a confirm window plus an attempt's
 # settle window) and shows activity above the menu's own is re-declared as a launch even though nothing we sent explains it.
 RESCUE_TICKS = MENU_EXIT_CONFIRM_TICKS + SETTLE_TICKS
@@ -316,6 +320,9 @@ class PlayLoop:
         self._tentative: _Tentative | None = None
         self._verified_launch = False
         self._has_left_start_menu = False
+        self._post_leave_escape_only = False
+        self._post_leave_escape_cooldown = 0
+        self._post_leave_escape_restore_verified = False
         self._static_returns = 0
         self._coherent_surface_exemptions = 0
         self._static_return_due = False
@@ -733,6 +740,11 @@ class PlayLoop:
         """
         if self._cooldown_left > 0 or self._idle_left > 0:
             return dict(SKIP)
+        if self._post_leave_escape_only:
+            if self._post_leave_escape_cooldown > 0:
+                return dict(SKIP)
+            self._next_is_replay = False
+            return {"tool": "press_key", "key": BACK_KEY}
         learned = self.memory.game.menu_exit_action
         if learned and self._replay_failures < REPLAY_RETRY_LIMIT:
             self._next_is_replay = True
@@ -761,7 +773,13 @@ class PlayLoop:
             return dict(SKIP)
         return candidate
 
-    def _enter_menu(self, adopt_page: bool = False, continuous: bool = False, cut_ticks: Any = ()) -> None:
+    def _enter_menu(
+        self,
+        adopt_page: bool = False,
+        continuous: bool = False,
+        cut_ticks: Any = (),
+        strong_reentry: bool = False,
+    ) -> None:
         """(Re-)enter START_MENU.
 
         `adopt_page`: the frame on screen is a verified new menu page (new reference, noise and envelope forgotten, a full
@@ -769,9 +787,16 @@ class PlayLoop:
         ended, a flicker reverted): it becomes the reference for the next attempt and the measured idle model is kept, so
         only a short pause is needed when that model is valid. Otherwise (a new game, a reload) continuity is broken and
         the menu is observed for the full idle phase before the first attempt.
+
+        `strong_reentry`: explicit reload or long static/death evidence may use the remembered launch action. Other post-leave
+        entries use a back action instead of the first-boot launch cycle.
         """
         self._in_menu = True
         self.mode = Mode.START_MENU
+        strong_reentry = strong_reentry or self._unresponsive_page
+        self._post_leave_escape_only = self._has_left_start_menu and not strong_reentry
+        if strong_reentry:
+            self._post_leave_escape_cooldown = 0
         self._pending_launch = None
         self._attempt_age = None
         self._replay_failures = 0
@@ -797,6 +822,7 @@ class PlayLoop:
                     [dict(a) for a in self._audit_chain],
                 ),
             )
+        self._post_leave_escape_restore_verified = self._verified_launch
         self._audit = None
         self._trial = None
         self._verified_launch = False
@@ -829,6 +855,7 @@ class PlayLoop:
     def _commit_launch(self, action: Action) -> None:
         """The launch is verified (or needs no verification): remember its action for replay and credit its key."""
         self._verified_launch = True
+        self._has_left_start_menu = True
         self.memory.game.menu_exit_action = dict(action)
         key = action.get("key")
         if isinstance(key, str):
@@ -848,11 +875,14 @@ class PlayLoop:
         """
         action = self._confirm_action or {}
         was_replay = self._confirm_is_replay
+        if self._post_leave_escape_only and action.get("key") == BACK_KEY:
+            self._resume_from_escape()
+            return
         self._clear_confirmation()
         self._pending_launch = None
         self._attempt_age = None
         self._in_menu = False
-        self._has_left_start_menu = True
+        self._post_leave_escape_only = False
         self._replay_failures = 0
         untried = [p for p in self._probes if p.label not in self._explore_judged]
         self._explore_plan = ExplorePlan(untried)
@@ -878,6 +908,22 @@ class PlayLoop:
             carry, self._audit_carry = self._audit_carry, None
             if carry is not None and was_replay:
                 self._begin_audit(carry[0], carry[1])
+
+    def _resume_from_escape(self) -> None:
+        """The post-leave Escape changed the surface: resume play without recording it as a launch."""
+        self._clear_confirmation()
+        self._pending_launch = None
+        self._attempt_age = None
+        self._in_menu = False
+        self._verified_launch = self._post_leave_escape_restore_verified
+        self._post_leave_escape_only = False
+        self._post_leave_escape_cooldown = 0
+        self._tentative = None
+        self._audit = None
+        self._trial = None
+        self._score = None
+        untried = [p for p in self._probes if p.label not in self._explore_judged]
+        self._explore_plan = ExplorePlan(untried)
 
     def _rescue_launch(self) -> None:
         """The loop is in START_MENU but the screen is far from the menu it verified and alive: the game is running (the
@@ -1191,7 +1237,7 @@ class PlayLoop:
         self._rescue_blocked = True
         self._fail_attempt(False)
         self.memory.on_death_or_reload()
-        self._enter_menu(adopt_page=True)
+        self._enter_menu(adopt_page=True, strong_reentry=True)
 
     def _trial_action(self) -> Action:
         trial = self._trial
@@ -1441,6 +1487,8 @@ class PlayLoop:
             self._last_attempt = None
             self._last_attempt_replay = False
             self._has_left_start_menu = False
+            self._post_leave_escape_cooldown = 0
+            self._post_leave_escape_restore_verified = False
             self._static_returns = 0
             self._coherent_surface_exemptions = 0
             self._enter_menu()
@@ -1449,7 +1497,7 @@ class PlayLoop:
             self._explored_s = 0.0
         elif self.is_reload(obs):
             self.memory.on_death_or_reload()
-            self._enter_menu()
+            self._enter_menu(strong_reentry=True)
 
         self._now_s = elapsed
         self._since_input += 1
@@ -1458,11 +1506,17 @@ class PlayLoop:
             self._attempt_age += 1
         if self._in_menu and self._cooldown_left > 0:
             self._cooldown_left -= 1
+        if self._post_leave_escape_cooldown > 0:
+            self._post_leave_escape_cooldown -= 1
 
         perception = self.perceive(obs)
         if perception.returned_to_menu and not self._in_menu:
             self.memory.on_death_or_reload()
-            self._enter_menu(continuous=True)
+            reading = self._reading
+            strong = self._audit is not None or self._difference_fn is not None or (
+                reading is not None and reading.distance <= POST_LEAVE_EXACT_MENU_DISTANCE
+            )
+            self._enter_menu(continuous=True, strong_reentry=strong)
             perception.scene_changed = True
         self._update_menu_state(perception, refused)
         perception.in_menu = self._in_menu
@@ -1474,7 +1528,7 @@ class PlayLoop:
             self._static_return_due = False
             self._static_returns += 1
             self.memory.on_death_or_reload()
-            self._enter_menu(continuous=True)
+            self._enter_menu(continuous=True, strong_reentry=True)
             perception.scene_changed = True
         perception.in_menu = self._in_menu
         tick_s = 0.0 if self._last_elapsed is None else max(0.0, elapsed - self._last_elapsed)
@@ -1514,6 +1568,8 @@ class PlayLoop:
             self._burst_attempts += 1
             if action.get("tool") == "click":
                 self._burst_clicks += 1
+            if self._post_leave_escape_only and action.get("key") == BACK_KEY:
+                self._post_leave_escape_cooldown = POST_LEAVE_ESCAPE_COOLDOWN_TICKS
         if self._in_menu and self._idle_left > 0:
             self._idle_used += 1
             holding = (
