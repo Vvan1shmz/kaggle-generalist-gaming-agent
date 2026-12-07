@@ -37,7 +37,7 @@ from .perception import (
 )
 from .protocol_adapter import normalize_tools, viewport_from
 from .review import ReviewLedger
-from .scene import CADENCE_K, CELL_FLOOR, LATE_EFFECT_TICKS, MAX_LEVEL, SceneReading, SceneTracker
+from .scene import CADENCE_K, CELL_FLOOR, JITTER_FLOOR, LATE_EFFECT_TICKS, MAX_LEVEL, SceneReading, SceneTracker
 from .score import ScorePolicy
 
 DEFAULT_WIDTH = 1600
@@ -93,6 +93,10 @@ MAX_COHERENT_SURFACE_EXEMPTIONS = 2
 # is the other direction and stays 2; a menu look-alike frame that lasts one or two ticks (a pause card, a flash, one blend
 # frame on the way to the menu) must not flip the state.
 RETURN_CONFIRM_TICKS = 3
+# After the first leave from START_MENU, a return to the menu needs the current whole frame to be within twice the measured
+# static-frame jitter of the pre-launch menu baseline. Before that first leave the existing adaptive near_reference rule is
+# unchanged; this gate prevents a slightly different secondary page from restarting the full launch cycle.
+POST_LEAVE_MENU_DISTANCE = 2 * JITTER_FLOOR
 # RESCUE_TICKS: a scene that stays far from the verified menu baseline for this many ticks (a confirm window plus an attempt's
 # settle window) and shows activity above the menu's own is re-declared as a launch even though nothing we sent explains it.
 RESCUE_TICKS = MENU_EXIT_CONFIRM_TICKS + SETTLE_TICKS
@@ -311,6 +315,7 @@ class PlayLoop:
         self._last_attempt_replay = False
         self._tentative: _Tentative | None = None
         self._verified_launch = False
+        self._has_left_start_menu = False
         self._static_returns = 0
         self._coherent_surface_exemptions = 0
         self._static_return_due = False
@@ -456,6 +461,7 @@ class PlayLoop:
             and self._tentative is None
             and self._reading is not None
             and self._reading.near_streak >= RETURN_CONFIRM_TICKS
+            and (not self._has_left_start_menu or self._reading.distance <= POST_LEAVE_MENU_DISTANCE)
         )
         return Perception(
             frame_changed=changed,
@@ -846,6 +852,7 @@ class PlayLoop:
         self._pending_launch = None
         self._attempt_age = None
         self._in_menu = False
+        self._has_left_start_menu = True
         self._replay_failures = 0
         untried = [p for p in self._probes if p.label not in self._explore_judged]
         self._explore_plan = ExplorePlan(untried)
@@ -1433,6 +1440,7 @@ class PlayLoop:
             self._failed_labels.clear()
             self._last_attempt = None
             self._last_attempt_replay = False
+            self._has_left_start_menu = False
             self._static_returns = 0
             self._coherent_surface_exemptions = 0
             self._enter_menu()
