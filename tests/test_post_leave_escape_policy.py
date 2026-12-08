@@ -121,6 +121,29 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in actions))
         self.assertFalse(any(action.get("tool") == "click" for action in actions))
 
+    def test_repeated_soft_reload_keeps_escape_restore_and_can_resume(self):
+        """A second soft reload while already Escape-only must not clobber restore_verified (Bugbot High)."""
+        sim = weak_reentry_scene()
+        sim.run(30)
+        self.assertTrue(sim.loop._verified_launch)
+        sim.last = {"tool": "skip", "dropped": "reload"}
+        sim.step()
+        self.assertTrue(sim.loop._in_menu)
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        self.assertTrue(sim.loop._post_leave_escape_restore_verified)
+        sim.last = {"tool": "skip", "ok": True, "dropped": [{"tool": None, "code": "reload", "reason": "page left"}]}
+        sim.step()
+        self.assertTrue(sim.loop._in_menu)
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        self.assertTrue(
+            sim.loop._post_leave_escape_restore_verified,
+            "repeated soft reload while already in menu must not clear restore_verified",
+        )
+        sim.loop._resume_from_escape()
+        self.assertFalse(sim.loop._in_menu, "Escape surface change must still be able to resume play")
+        self.assertTrue(sim.loop._verified_launch)
+        self.assertFalse(sim.loop._post_leave_escape_only)
+
     def test_hard_relaunch_keeps_remembered_relaunch(self):
         sim = weak_reentry_scene()
         sim.run(30)

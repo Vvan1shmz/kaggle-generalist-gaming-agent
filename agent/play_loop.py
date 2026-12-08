@@ -1537,7 +1537,13 @@ class PlayLoop:
             self._explored_s = 0.0
         elif self.is_reload(obs):
             self.memory.on_death_or_reload()
-            self._enter_menu(strong_reentry=self.is_hard_reload(obs))
+            hard = self.is_hard_reload(obs)
+            # Soft page-left reload while already post-leave in START_MENU must not call `_enter_menu` again:
+            # that path would snapshot `_post_leave_escape_restore_verified` from the already-cleared
+            # `_verified_launch` and trap `_resume_from_escape` in Escape-only forever (F28 Bugbot).
+            # First-boot soft reloads (gate not left yet) still re-enter so confirmation / idle reset.
+            if hard or not self._in_menu or not self._has_left_start_menu:
+                self._enter_menu(strong_reentry=hard)
 
         self._now_s = elapsed
         self._since_input += 1
