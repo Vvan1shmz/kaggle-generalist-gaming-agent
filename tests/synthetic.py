@@ -88,12 +88,14 @@ class Sim:
         self.last: dict = {}
         self.program_left = 0.0
 
-    def step(self, program_left: float = 0.0) -> dict:
+    def step(self, program_left: float = 0.0, elapsed: float | None = None) -> dict:
+        """One observation. `elapsed` overrides the auto-advancing clock, so a test can freeze it (a page reload
+        whose observation stalls the harness) or rewind it (a new game)."""
         i = len(self.actions)
         token = self.bank.add(self.scene(i, self))
         obs = {
             "image": token,
-            "elapsed_s": round(i * 0.2, 2),
+            "elapsed_s": round(i * 0.2, 2) if elapsed is None else elapsed,
             "program_left_s": program_left,
             "last_action": self.last,
             "info": self.info,

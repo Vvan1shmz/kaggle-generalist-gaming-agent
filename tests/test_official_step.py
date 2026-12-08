@@ -167,7 +167,7 @@ class RemainingTimeTest(unittest.TestCase):
         run.step()
         run.agent.loop.memory.game.menu_exit_action = {"tool": "press_key", "key": "Space"}
         games = run.agent.loop.game_count
-        # same elapsed as the previous observation and an empty last_action would normally read as a new game
+        # same elapsed as the previous observation and an empty last_action: not a new game (only a backwards clock is)
         obs = make_observation(0.0, last_action={}, remaining_s=0.0)
         action = run.agent.step(obs, run.tools)
         self.assertEqual((action.tool, action.params), ("skip", {}))
@@ -193,11 +193,12 @@ class RemainingTimeTest(unittest.TestCase):
     def test_next_game_after_an_ended_one_is_a_new_game(self):
         run = Run()
         run.step()
+        run.step()  # the old game ran to a nonzero clock before ending
         run.step(remaining_s=0.0)
         games = run.agent.loop.game_count
         run.t = 0.0
         run.last = {}
-        action = run.step()
+        action = run.step()  # the new episode's clock restarts from 0: strictly backwards
         self.assertEqual(run.agent.loop.game_count, games + 1)
         self.assertEqual(action.tool, "press_key")
 
