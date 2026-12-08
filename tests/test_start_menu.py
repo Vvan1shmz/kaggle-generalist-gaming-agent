@@ -67,6 +67,32 @@ class NewGameDetectionTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(loop.is_new_game({"elapsed_s": value}))
 
+    def test_unusable_elapsed_does_not_poison_last_elapsed_for_later_restart(self):
+        """tick must not store 0.0 from an unusable elapsed_s: that hid a later restart at 0 and could jump stall
+        timers by the previous clock (F29 Bugbot High)."""
+        loop = PlayLoop(difference_fn=byte_difference)
+        loop.tick(obs(0.0, b"m0"))
+        loop.tick(obs(5.0, b"play", last_action=SPACE))
+        self.assertEqual(loop._last_elapsed, 5.0)
+        games = loop.game_count
+        stalled_before = loop._stalled_s
+        for value in (None, False, "bad", float("nan")):
+            with self.subTest(value=value):
+                bad = {
+                    "image": b"bad",
+                    "elapsed_s": value,
+                    "last_action": {},
+                    "info": {"controls": "Press Space to start", "width": 1600, "height": 900},
+                }
+                if value is None:
+                    bad.pop("elapsed_s")  # absent key is also unusable
+                loop.tick(bad)
+                self.assertEqual(loop.game_count, games, "unusable elapsed is not a new game")
+                self.assertEqual(loop._last_elapsed, 5.0, "unusable elapsed must not rewrite the episode clock to 0")
+                self.assertLessEqual(loop._stalled_s - stalled_before, 0.01, "stall timers must not jump by the old clock")
+        loop.tick(obs(0.0, b"restart"))
+        self.assertEqual(loop.game_count, games + 1, "a real restart at 0 is still backwards vs the preserved clock")
+
 
 class MenuToExploreTest(unittest.TestCase):
     def test_first_tick_emits_launch_action_in_start_menu(self):

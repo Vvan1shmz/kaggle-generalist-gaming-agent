@@ -214,6 +214,22 @@ def _remaining_s(info: Any) -> float | None:
     return number if number == number else None
 
 
+def _elapsed_s(obs: Any) -> float | None:
+    """obs["elapsed_s"] as a float, None when absent/None/bool/unparseable/NaN.
+
+    Callers must not invent 0.0 for an unusable mid-episode clock: storing that in `_last_elapsed` would hide a later
+    real restart at 0 (not backwards vs 0) and let stall/explore timers jump by the previous clock (F29 Bugbot).
+    """
+    value = _get(obs, "elapsed_s")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number else None
+
+
 def _dropped_code_matches(dropped: Any, codes: tuple[str, ...]) -> bool:
     """Whether a dropped-requests value carries one of the given codes. Official form: a list of {"tool", "code",
     "reason"}; only the code decides (input_failed/release_failed do not match, reason text does not). The legacy form
@@ -410,14 +426,8 @@ class PlayLoop:
         """
         if self._last_elapsed is None:
             return True
-        value = _get(obs, "elapsed_s")
-        if value is None or isinstance(value, bool):
-            return False
-        try:
-            elapsed = float(value)
-        except (TypeError, ValueError):
-            return False
-        if elapsed != elapsed:  # NaN
+        elapsed = _elapsed_s(obs)
+        if elapsed is None:
             return False
         return elapsed < self._last_elapsed
 
@@ -1511,7 +1521,17 @@ class PlayLoop:
         """One decision as a flat action dict. `tools` is None, a name -> schema mapping or a list of ToolSpec-like."""
         if _get(obs, "image") is None:
             return dict(SKIP)
-        elapsed = float(_get(obs, "elapsed_s", 0.0) or 0.0)
+        parsed_elapsed = _elapsed_s(obs)
+        if parsed_elapsed is not None:
+            elapsed = parsed_elapsed
+        elif self._last_elapsed is not None:
+            # Unusable mid-episode clocks keep the previous episode time. Inventing 0.0 here used to rewrite
+            # `_last_elapsed` and then hide a real restart at 0 / inflate stall timers (F29 Bugbot).
+            elapsed = self._last_elapsed
+        else:
+            # First observation: absent/None still starts at 0. Present-but-unparseable values fail closed
+            # (raise → Agent.step returns skip) so garbage obs cannot start a launch cycle.
+            elapsed = float(_get(obs, "elapsed_s", 0.0) or 0.0)
         info = _get(obs, "info", {}) or {}
         remaining = _remaining_s(info)
         if remaining is not None and remaining <= 0.0:
@@ -1637,7 +1657,8 @@ class PlayLoop:
         self.remember(action, perception)
         self.micro_review(elapsed)
 
-        self._last_elapsed = elapsed
+        if parsed_elapsed is not None or self._last_elapsed is None:
+            self._last_elapsed = elapsed
         self.tick_count += 1
         return action
 
