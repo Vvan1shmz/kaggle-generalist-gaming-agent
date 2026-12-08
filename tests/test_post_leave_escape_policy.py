@@ -171,6 +171,43 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in actions))
         self.assertFalse(any(action.get("tool") == "click" for action in actions))
 
+    def test_the_post_leave_ban_is_structural_in_launch_action(self):
+        """The ban is a live condition on the verified-leave gate, not a per-entry flag write: no state a menu-entry
+        path can lose re-opens the launch plan. Only the hard-relaunch arm (`_strong_reentry`) does."""
+        sim = weak_reentry_scene()
+        sim.run(30)
+        self.assertTrue(sim.loop._has_left_start_menu)
+        sim.loop._enter_menu(adopt_page=True)
+        sim.loop._idle_left = 0
+        sim.loop._cooldown_left = 0
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        self.assertEqual(sim.loop._launch_action(), {"tool": "press_key", "key": "Escape"})
+        self.assertFalse(sim.loop._strong_reentry)
+        sim.loop._strong_reentry = False  # even with bookkeeping lost, the live gate still bans the plan
+        self.assertEqual(sim.loop._launch_action(), {"tool": "press_key", "key": "Escape"})
+        sim.loop._strong_reentry = True  # only the hard-relaunch arm re-opens the remembered launch
+        self.assertFalse(sim.loop._post_leave_escape_only)
+        self.assertEqual(sim.loop._launch_action(), dict(sim.loop.memory.game.menu_exit_action))
+
+    def test_hard_relaunch_arm_is_consumed_by_leaving_the_menu(self):
+        """A hard relaunch allows one re-entry; once the menu is left again, ordinary returns are Escape-only."""
+        sim = weak_reentry_scene()
+        sim.run(30)
+        remembered = dict(sim.loop.memory.game.menu_exit_action)
+        sim.last = {"tool": "skip", "dropped": "relaunch"}
+        sim.step()
+        self.assertFalse(sim.loop._post_leave_escape_only, "the hard relaunch armed the entry")
+        sim.loop._idle_left = 0
+        sim.loop._cooldown_left = 0
+        self.assertEqual(sim.loop._launch_action(), remembered)
+        sim.loop._leave_menu()
+        self.assertFalse(sim.loop._in_menu)
+        sim.loop._enter_menu(continuous=True)  # an ordinary return afterwards
+        sim.loop._idle_left = 0
+        sim.loop._cooldown_left = 0
+        self.assertTrue(sim.loop._post_leave_escape_only, "the arm must not stick past the exit")
+        self.assertEqual(sim.loop._launch_action(), {"tool": "press_key", "key": "Escape"})
+
     def test_hard_relaunch_keeps_remembered_relaunch(self):
         sim = weak_reentry_scene()
         sim.run(30)
