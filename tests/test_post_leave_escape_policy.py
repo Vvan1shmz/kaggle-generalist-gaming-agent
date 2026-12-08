@@ -144,6 +144,33 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         self.assertTrue(sim.loop._verified_launch)
         self.assertFalse(sim.loop._post_leave_escape_only)
 
+    def test_frozen_clock_after_a_verified_leave_keeps_the_escape_policy(self):
+        """The cavebots death shape with dropped=0: the reload's first observation freezes the clock and carries no
+        action echo. That is not a new game — the gate, the remembered launch and the Escape policy must survive."""
+        sim = weak_reentry_scene()
+        sim.run(30)
+        self.assertTrue(sim.loop._has_left_start_menu)
+        games = sim.loop.game_count
+        remembered = dict(sim.loop.memory.game.menu_exit_action)
+        sim.loop._enter_menu(adopt_page=True)  # the death/reload page already brought the loop back to START_MENU
+        sim.loop._idle_left = 0
+        sim.loop._cooldown_left = 0
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        sim.last = {}  # the post-reload observation carries no action echo
+        frozen = sim.step(elapsed=sim.loop._last_elapsed)  # and the clock did not move
+        self.assertEqual(frozen, {"tool": "press_key", "key": "Escape"})
+        self.assertEqual(sim.loop.game_count, games, "a frozen clock is not a new game")
+        self.assertTrue(sim.loop._has_left_start_menu)
+        self.assertEqual(sim.loop.memory.game.menu_exit_action, remembered)
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        sim.run(40)
+        actions = self.start_actions(sim, after=30)
+        self.assertTrue(actions)
+        self.assertTrue(all(action == {"tool": "press_key", "key": "Escape"} for action in actions))
+        self.assertNotIn(remembered, actions, "the remembered launch is not replayed after a frozen-clock obs")
+        self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in actions))
+        self.assertFalse(any(action.get("tool") == "click" for action in actions))
+
     def test_hard_relaunch_keeps_remembered_relaunch(self):
         sim = weak_reentry_scene()
         sim.run(30)

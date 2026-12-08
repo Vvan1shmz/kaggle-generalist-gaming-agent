@@ -401,12 +401,25 @@ class PlayLoop:
         self._rescue_blocked = False
 
     def is_new_game(self, obs: Any) -> bool:
-        """Elapsed time went backwards, or did not move with an empty last_action."""
-        elapsed = float(_get(obs, "elapsed_s", 0.0) or 0.0)
-        last_action = _get(obs, "last_action")
+        """The episode clock went backwards; the very first observation starts the first game.
+
+        A frozen clock (a page-left reload whose observation stalls the harness and carries no action echo) or an
+        unusable one (absent, None, bool, unparseable, NaN) is not a new game: a spurious reset after a verified menu
+        exit would clear the post-leave gate and the remembered launch action and re-arm the first-boot
+        Space/Enter/click launch cycle (F29, a death-restart reload that dropped nothing).
+        """
         if self._last_elapsed is None:
             return True
-        return elapsed < self._last_elapsed or (elapsed == self._last_elapsed and not last_action)
+        value = _get(obs, "elapsed_s")
+        if value is None or isinstance(value, bool):
+            return False
+        try:
+            elapsed = float(value)
+        except (TypeError, ValueError):
+            return False
+        if elapsed != elapsed:  # NaN
+            return False
+        return elapsed < self._last_elapsed
 
     def is_reload(self, obs: Any) -> bool:
         """The previous action was dropped because the game restarted (a page-left reload or a browser relaunch)."""

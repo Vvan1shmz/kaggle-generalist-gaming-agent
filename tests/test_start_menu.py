@@ -24,6 +24,50 @@ def obs(elapsed, image, controls="Press Space to start", last_action=None, progr
     }
 
 
+class NewGameDetectionTest(unittest.TestCase):
+    """A new game is only the episode clock going backwards (or the very first observation).
+
+    A frozen clock with no action echo — the shape of a mid-episode page reload whose observation stalls the harness
+    (F29, cavebots deaths with dropped=0) — must never read as a new game: that reset would clear the verified-leave
+    gate and restart the first-boot Space/Enter/click launch cycle.
+    """
+
+    def loop(self):
+        loop = PlayLoop()
+        loop._last_elapsed = 5.0
+        return loop
+
+    def test_first_observation_is_a_new_game_even_without_elapsed(self):
+        loop = PlayLoop()
+        self.assertIsNone(loop._last_elapsed)
+        self.assertTrue(loop.is_new_game({}))
+        self.assertTrue(loop.is_new_game({"elapsed_s": 0.0}))
+
+    def test_elapsed_going_backwards_is_a_new_game(self):
+        loop = self.loop()
+        self.assertTrue(loop.is_new_game({"elapsed_s": 4.9}))
+        self.assertTrue(loop.is_new_game({"elapsed_s": 4.9, "last_action": {"tool": "skip"}}))
+
+    def test_frozen_clock_without_an_action_echo_is_not_a_new_game(self):
+        loop = self.loop()
+        self.assertFalse(loop.is_new_game({"elapsed_s": 5.0, "last_action": None}))
+        self.assertFalse(loop.is_new_game({"elapsed_s": 5.0}))
+
+    def test_frozen_clock_with_an_action_echo_is_not_a_new_game(self):
+        loop = self.loop()
+        self.assertFalse(loop.is_new_game({"elapsed_s": 5.0, "last_action": {"tool": "skip"}}))
+
+    def test_forward_clock_is_not_a_new_game(self):
+        loop = self.loop()
+        self.assertFalse(loop.is_new_game({"elapsed_s": 5.2, "last_action": None}))
+
+    def test_unusable_elapsed_mid_episode_is_not_a_new_game(self):
+        loop = self.loop()
+        for value in (None, True, False, "bad", float("nan")):
+            with self.subTest(value=value):
+                self.assertFalse(loop.is_new_game({"elapsed_s": value}))
+
+
 class MenuToExploreTest(unittest.TestCase):
     def test_first_tick_emits_launch_action_in_start_menu(self):
         loop = PlayLoop(difference_fn=byte_difference)
