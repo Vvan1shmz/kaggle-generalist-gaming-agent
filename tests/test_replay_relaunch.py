@@ -1,8 +1,7 @@
-"""After any re-entry into START_MENU the scene tracker keeps a valid reference, so the replay launch is re-detected (R1).
+"""After a post-leave menu return the scene tracker keeps a valid reference while the secondary Escape response is detected.
 
-Scenario: launch, play for a while, return to the menu (the same frame, or a different static page), and launch again with
-the verified action. Parameters (launch shift 0.03-0.2, latency 1-6 ticks) are generic examples. Synthetic thumbnails through
-the decoder hook: no Pillow needed, with or without it.
+Only an explicit reload/relaunch may replay the remembered launch. Ordinary returns use Escape. Parameters (launch shift
+0.03-0.2, latency 1-6 ticks) are generic examples. Synthetic thumbnails through the decoder hook: no Pillow needed.
 """
 
 import random
@@ -13,6 +12,7 @@ from agent.play_loop import PlayLoop
 from tests.synthetic import Sim, living_game, noisy, pattern
 
 SPACE = {"tool": "press_key", "key": "Space"}
+ESCAPE = {"tool": "press_key", "key": "Escape"}
 SHIFTS = (0.03, 0.05, 0.08, 0.12, 0.2)
 LATENCIES = (1, 2, 3, 4, 6)
 
@@ -85,7 +85,7 @@ class Episode:
 
 
 class ReplayAfterReturnTest(unittest.TestCase):
-    def test_second_launch_is_re_detected_as_fast_as_the_first(self):
+    def test_post_leave_escape_is_detected_as_fast_as_the_first_launch(self):
         for shift in SHIFTS:
             for latency in LATENCIES:
                 with self.subTest(shift=shift, latency=latency):
@@ -100,9 +100,10 @@ class ReplayAfterReturnTest(unittest.TestCase):
                     self.assertLessEqual(second_left - second_attempt, first_lag + 2, "small lag only")
                     learned = episode.sim.loop.memory.game.menu_exit_action
                     self.assertIsNotNone(learned)
-                    self.assertEqual(episode.sim.actions[second_attempt], learned, "the verified action is replayed")
+                    self.assertEqual(episode.sim.actions[second_attempt], ESCAPE, "post-leave returns use Escape")
+                    self.assertNotEqual(episode.sim.actions[second_attempt], learned, "the launch is not replayed")
 
-    def test_return_to_the_menu_is_noticed_quickly_and_the_pause_before_the_replay_is_short(self):
+    def test_return_to_the_menu_is_noticed_quickly_and_the_pause_before_escape_is_short(self):
         episode = Episode(0.05, 2).run()
         again = episode.reentry()
         self.assertLessEqual(again - episode.returned_at, 4)
@@ -140,7 +141,7 @@ class ReplayAfterReturnTest(unittest.TestCase):
         self.assertTrue(loop._tracker.model_valid)
         self.assertEqual(loop.memory.game.menu_exit_action, SPACE)
 
-    def test_noisy_menus_and_long_games_replay_too(self):
+    def test_noisy_menus_and_long_games_still_observe_the_escape_response(self):
         for noise, game_ticks in ((0.0, 25), (0.005, 90), (0.01, 50)):
             with self.subTest(noise=noise, game_ticks=game_ticks):
                 episode = Episode(0.12, 2, noise=noise, game_ticks=game_ticks, ticks=260).run()

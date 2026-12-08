@@ -97,9 +97,6 @@ RETURN_CONFIRM_TICKS = 3
 # static-frame jitter of the pre-launch menu baseline. Before that first leave the existing adaptive near_reference rule is
 # unchanged; this gate prevents a slightly different secondary page from restarting the full launch cycle.
 POST_LEAVE_MENU_DISTANCE = 2 * JITTER_FLOOR
-# A frame in the exact menu band is strong enough for a remembered relaunch; the middle band is a secondary surface and uses
-# one back action instead of the first-boot Space/Enter/click policy.
-POST_LEAVE_EXACT_MENU_DISTANCE = 1.25 * JITTER_FLOOR
 POST_LEAVE_ESCAPE_COOLDOWN_TICKS = 10
 # RESCUE_TICKS: a scene that stays far from the verified menu baseline for this many ticks (a confirm window plus an attempt's
 # settle window) and shows activity above the menu's own is re-declared as a launch even though nothing we sent explains it.
@@ -788,8 +785,8 @@ class PlayLoop:
         only a short pause is needed when that model is valid. Otherwise (a new game, a reload) continuity is broken and
         the menu is observed for the full idle phase before the first attempt.
 
-        `strong_reentry`: explicit reload or long static/death evidence may use the remembered launch action. Other post-leave
-        entries use a back action instead of the first-boot launch cycle.
+        `strong_reentry`: explicit hard reload or an audit-proven unresponsive page may use the remembered launch action.
+        Other post-leave entries use a back action instead of the first-boot launch cycle.
         """
         self._in_menu = True
         self.mode = Mode.START_MENU
@@ -924,6 +921,13 @@ class PlayLoop:
         self._score = None
         untried = [p for p in self._probes if p.label not in self._explore_judged]
         self._explore_plan = ExplorePlan(untried)
+        carry, self._audit_carry = self._audit_carry, None
+        if carry is not None and self._verified_launch and self._now_s - carry[1][9] <= AUDIT_MAX_S:
+            chain = [dict(action) for action in carry[1][13]]
+            action = carry[0].action
+            if action and all(self._label(earlier) != self._label(action) for earlier in chain):
+                chain.append(dict(action))
+            self._begin_audit(carry[0], carry[1][:13] + (chain,) + carry[1][14:])
 
     def _rescue_launch(self) -> None:
         """The loop is in START_MENU but the screen is far from the menu it verified and alive: the game is running (the
@@ -1512,11 +1516,7 @@ class PlayLoop:
         perception = self.perceive(obs)
         if perception.returned_to_menu and not self._in_menu:
             self.memory.on_death_or_reload()
-            reading = self._reading
-            strong = self._audit is not None or self._difference_fn is not None or (
-                reading is not None and reading.distance <= POST_LEAVE_EXACT_MENU_DISTANCE
-            )
-            self._enter_menu(continuous=True, strong_reentry=strong)
+            self._enter_menu(continuous=True)
             perception.scene_changed = True
         self._update_menu_state(perception, refused)
         perception.in_menu = self._in_menu
@@ -1528,7 +1528,7 @@ class PlayLoop:
             self._static_return_due = False
             self._static_returns += 1
             self.memory.on_death_or_reload()
-            self._enter_menu(continuous=True, strong_reentry=True)
+            self._enter_menu(continuous=True)
             perception.scene_changed = True
         perception.in_menu = self._in_menu
         tick_s = 0.0 if self._last_elapsed is None else max(0.0, elapsed - self._last_elapsed)
