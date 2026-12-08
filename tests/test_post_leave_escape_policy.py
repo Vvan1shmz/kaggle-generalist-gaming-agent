@@ -1,0 +1,98 @@
+"""Post-leave secondary surfaces use Escape instead of replaying the first-boot launch cycle."""
+
+from __future__ import annotations
+
+import random
+import unittest
+
+from agent.play_loop import Mode
+from tests.synthetic import Sim, flat, living_game, noisy, offset
+
+
+def weak_reentry_scene(seed=5):
+    rng = random.Random(seed)
+    menu = flat(40)
+
+    def scene(i, sim):
+        first = sim.first_input()
+        if first is None or i < first + 2:
+            return noisy(menu, 0.002, rng)
+        age = i - (first + 2)
+        if 30 <= age < 44:
+            return noisy(offset(menu, 0.0035), 0.0, rng)
+        return living_game(i, rng, base=menu, shift=0.05)
+
+    return Sim(scene)
+
+
+class PostLeaveEscapePolicyTest(unittest.TestCase):
+    def start_actions(self, sim, after=20):
+        return [
+            sim.actions[i]
+            for i in range(after, len(sim.actions))
+            if sim.modes[i] == Mode.START_MENU.value and sim.actions[i]["tool"] != "skip"
+        ]
+
+    def test_first_boot_launch_is_unchanged(self):
+        sim = weak_reentry_scene()
+        sim.run(20)
+        self.assertEqual(sim.actions[sim.first_input()], {"tool": "press_key", "key": "Space"})
+        self.assertTrue(sim.loop._verified_launch)
+        self.assertTrue(sim.loop._has_left_start_menu)
+
+    def test_weak_post_leave_return_emits_escape_not_the_launch_cycle(self):
+        sim = weak_reentry_scene()
+        sim.run(90)
+        actions = self.start_actions(sim)
+        self.assertTrue(actions)
+        self.assertTrue(all(action.get("key") == "Escape" and action.get("tool") == "press_key" for action in actions))
+        self.assertTrue(any(action.get("key") == "Escape" for action in actions))
+        self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in actions))
+        self.assertFalse(any(action.get("tool") == "click" for action in actions))
+        self.assertNotEqual(sim.loop.mode, Mode.START_MENU)
+
+    def test_a_non_gated_enter_menu_path_also_uses_escape(self):
+        sim = weak_reentry_scene()
+        sim.run(45)
+        self.assertTrue(sim.loop._has_left_start_menu)
+        sim.loop._enter_menu(adopt_page=True)
+        sim.loop._idle_left = 0
+        sim.loop._cooldown_left = 0
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        self.assertEqual(sim.loop._launch_action(), {"tool": "press_key", "key": "Escape"})
+
+    def test_hard_reload_keeps_remembered_relaunch(self):
+        sim = weak_reentry_scene()
+        sim.run(30)
+        remembered = dict(sim.loop.memory.game.menu_exit_action)
+        self.assertEqual(remembered, {"tool": "press_key", "key": "Space"})
+        sim.last = {"tool": "skip", "dropped": "reload"}
+        sim.step()
+        self.assertTrue(sim.loop._has_left_start_menu)
+        self.assertFalse(sim.loop._post_leave_escape_only, "explicit reload is strong re-entry evidence")
+        sim.loop._idle_left = 0
+        sim.loop._cooldown_left = 0
+        self.assertEqual(sim.loop._launch_action(), remembered)
+
+    def test_new_game_resets_the_gate_and_escape_policy(self):
+        sim = weak_reentry_scene()
+        sim.run(30)
+        self.assertTrue(sim.loop._has_left_start_menu)
+        sim.loop._last_elapsed = 100.0
+        sim.step()
+        self.assertFalse(sim.loop._has_left_start_menu)
+        self.assertFalse(sim.loop._post_leave_escape_only)
+        self.assertEqual(sim.loop.mode, Mode.START_MENU)
+
+    def test_opaque_game_ids_have_identical_escape_trajectory(self):
+        outcomes = []
+        for game_id in ("opaque-a", "opaque-b"):
+            sim = weak_reentry_scene()
+            sim.info["game_id"] = game_id
+            sim.run(90)
+            outcomes.append((self.start_actions(sim), sim.loop.mode.value, sim.loop._has_left_start_menu))
+        self.assertEqual(outcomes[0], outcomes[1])
+
+
+if __name__ == "__main__":
+    unittest.main()
