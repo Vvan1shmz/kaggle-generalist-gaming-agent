@@ -348,7 +348,7 @@ class PlayLoop:
         self._tentative: _Tentative | None = None
         self._verified_launch = False
         self._has_left_start_menu = False
-        self._post_leave_escape_only = False
+        self._strong_reentry = False
         self._post_leave_escape_cooldown = 0
         self._post_leave_escape_restore_verified = False
         self._static_returns = 0
@@ -415,6 +415,15 @@ class PlayLoop:
         self._trial_wanted: Probe | None = None
         self._unresponsive_page = False
         self._rescue_blocked = False
+
+    @property
+    def _post_leave_escape_only(self) -> bool:
+        """The post-leave Escape-only state, derived live (the F30 belt): a verified leave happened and no hard
+        relaunch armed the current menu entry. Every reader (`_launch_action`, the menu-exit classification, the
+        Escape cooldown) sees the same live condition, so no menu-entry path can re-open the launch cycle by
+        forgetting a flag write: after a verified leave, START_MENU emits Escape or nothing unless a dropped
+        `relaunch` armed `_strong_reentry` for this entry."""
+        return self._in_menu and self._has_left_start_menu and not self._strong_reentry
 
     def is_new_game(self, obs: Any) -> bool:
         """The episode clock went backwards; the very first observation starts the first game.
@@ -839,7 +848,7 @@ class PlayLoop:
         """
         self._in_menu = True
         self.mode = Mode.START_MENU
-        self._post_leave_escape_only = self._has_left_start_menu and not strong_reentry
+        self._strong_reentry = bool(strong_reentry)
         if strong_reentry:
             self._post_leave_escape_cooldown = 0
         self._pending_launch = None
@@ -927,7 +936,7 @@ class PlayLoop:
         self._pending_launch = None
         self._attempt_age = None
         self._in_menu = False
-        self._post_leave_escape_only = False
+        self._strong_reentry = False
         self._replay_failures = 0
         untried = [p for p in self._probes if p.label not in self._explore_judged]
         self._explore_plan = ExplorePlan(untried)
@@ -966,12 +975,12 @@ class PlayLoop:
         if not self._post_leave_escape_restore_verified:
             self._in_menu = True
             self.mode = Mode.START_MENU
-            self._post_leave_escape_only = True
+            self._strong_reentry = False
             self._idle_left = 0
             return
         self._in_menu = False
         self._verified_launch = self._post_leave_escape_restore_verified
-        self._post_leave_escape_only = False
+        self._strong_reentry = False
         self._post_leave_escape_cooldown = 0
         self._tentative = None
         self._audit = None
