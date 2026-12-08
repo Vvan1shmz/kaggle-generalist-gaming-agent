@@ -785,12 +785,11 @@ class PlayLoop:
         only a short pause is needed when that model is valid. Otherwise (a new game, a reload) continuity is broken and
         the menu is observed for the full idle phase before the first attempt.
 
-        `strong_reentry`: explicit hard reload or an audit-proven unresponsive page may use the remembered launch action.
-        Other post-leave entries use a back action instead of the first-boot launch cycle.
+        `strong_reentry`: an explicit harness hard reload/relaunch may use the remembered launch action. Every other
+        post-leave entry uses a back action instead of the first-boot launch cycle.
         """
         self._in_menu = True
         self.mode = Mode.START_MENU
-        strong_reentry = strong_reentry or self._unresponsive_page
         self._post_leave_escape_only = self._has_left_start_menu and not strong_reentry
         if strong_reentry:
             self._post_leave_escape_cooldown = 0
@@ -907,10 +906,20 @@ class PlayLoop:
                 self._begin_audit(carry[0], carry[1])
 
     def _resume_from_escape(self) -> None:
-        """The post-leave Escape changed the surface: resume play without recording it as a launch."""
+        """The post-leave Escape changed the surface: resume play without recording it as a launch.
+
+        After a proven false-launch withdrawal the launch is no longer verified. Escape may advance that secondary page,
+        but the change is not evidence that play resumed, so stay in START_MENU and retry Escape after the normal cooldown.
+        """
         self._clear_confirmation()
         self._pending_launch = None
         self._attempt_age = None
+        if not self._post_leave_escape_restore_verified:
+            self._in_menu = True
+            self.mode = Mode.START_MENU
+            self._post_leave_escape_only = True
+            self._idle_left = 0
+            return
         self._in_menu = False
         self._verified_launch = self._post_leave_escape_restore_verified
         self._post_leave_escape_only = False
@@ -1241,7 +1250,8 @@ class PlayLoop:
         self._rescue_blocked = True
         self._fail_attempt(False)
         self.memory.on_death_or_reload()
-        self._enter_menu(adopt_page=True, strong_reentry=True)
+        self._verified_launch = False
+        self._enter_menu(adopt_page=True)
 
     def _trial_action(self) -> Action:
         trial = self._trial

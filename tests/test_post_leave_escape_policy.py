@@ -72,7 +72,7 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         sim.loop._cooldown_left = 0
         self.assertEqual(sim.loop._launch_action(), {"tool": "press_key", "key": "Escape"})
 
-    def test_audit_proven_unresponsive_page_keeps_the_remembered_launch(self):
+    def test_audit_proven_unresponsive_page_uses_escape(self):
         sim = weak_reentry_scene()
         sim.run(30)
         remembered = dict(sim.loop.memory.game.menu_exit_action)
@@ -81,8 +81,20 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         sim.loop._enter_menu(adopt_page=True)
         sim.loop._idle_left = 0
         sim.loop._cooldown_left = 0
-        self.assertFalse(sim.loop._post_leave_escape_only)
-        self.assertEqual(sim.loop._launch_action(), remembered)
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        self.assertEqual(sim.loop._launch_action(), {"tool": "press_key", "key": "Escape"})
+
+    def test_a_proven_false_launch_withdrawal_uses_escape(self):
+        sim = weak_reentry_scene()
+        sim.run(30)
+        self.assertIsNotNone(sim.loop._audit)
+        sim.loop._withdraw_launch()
+        self.assertTrue(sim.loop._unresponsive_page)
+        self.assertTrue(sim.loop._has_left_start_menu)
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        sim.loop._idle_left = 0
+        sim.loop._cooldown_left = 0
+        self.assertEqual(sim.loop._launch_action(), {"tool": "press_key", "key": "Escape"})
 
     def test_hard_reload_keeps_remembered_relaunch(self):
         sim = weak_reentry_scene()
