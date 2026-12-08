@@ -275,7 +275,7 @@ class ReturnToMenuTest(unittest.TestCase):
 
         return Sim(scene)
 
-    def test_frame_back_at_the_menu_baseline_after_a_verified_launch_replays_the_launch(self):
+    def test_frame_back_at_the_menu_baseline_after_a_verified_launch_uses_escape(self):
         sim = self.build(back_at=40)
         sim.run(36)
         self.assertEqual(sim.loop.memory.game.menu_exit_action, SPACE)
@@ -285,7 +285,7 @@ class ReturnToMenuTest(unittest.TestCase):
         self.assertNotEqual(sim.modes[41], "start_menu", "two ticks back at the baseline are not a return either")
         self.assertEqual(sim.modes[42], "start_menu")
         replay = [sim.actions[i] for i in sim.attempts() if i >= 42]
-        self.assertEqual(replay[0], SPACE, "the verified launch action is replayed")
+        self.assertEqual(replay[0], ESCAPE, "post-leave exact look-alikes use secondary escape")
         self.assertEqual(sim.loop.memory.game.menu_exit_action, SPACE, "game rules survive the return")
 
     def test_a_single_tick_near_the_baseline_is_not_a_return(self):
@@ -306,7 +306,7 @@ class ReturnToMenuTest(unittest.TestCase):
         self.assertIsNotNone(left)
         self.assertNotIn("start_menu", sim.modes[left:])
 
-    def test_a_long_static_screen_after_a_verified_launch_is_treated_as_returned_to_menu(self):
+    def test_a_long_static_screen_after_a_verified_launch_uses_escape(self):
         rng = random.Random(13)
         menu = flat(40)
         game_over = offset(pattern(9), 0.0)
@@ -326,7 +326,7 @@ class ReturnToMenuTest(unittest.TestCase):
         self.assertIn("stuck", after)
         self.assertIn("start_menu", after[after.index("stuck"):], "stall + ladder exhaustion re-enters START_MENU")
         replays = [sim.actions[i] for i in sim.attempts() if i > 30 + 10]
-        self.assertEqual(replays[0], SPACE)
+        self.assertEqual(replays[0], ESCAPE)
 
     def test_without_a_verified_action_the_candidate_list_continues(self):
         sim = self.build(back_at=10**6)

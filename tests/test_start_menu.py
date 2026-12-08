@@ -127,7 +127,7 @@ class ReplayTest(unittest.TestCase):
         loop.tick(obs(10.0, b"title", last_action={"tool": "skip", "dropped": "reload"}))
         self.assertEqual(loop.memory.game.menu_exit_action, SPACE)
 
-    def test_death_back_to_menu_replays_immediately(self):
+    def test_death_back_to_menu_uses_escape(self):
         class Dying(PlayLoop):
             die = False
 
@@ -142,7 +142,7 @@ class ReplayTest(unittest.TestCase):
         loop.tick(obs(0.4, b"game2", last_action=SKIP))
         loop.die = True
         action = loop.tick(obs(5.0, b"gameover", last_action=SKIP))
-        self.assertEqual(action, SPACE)
+        self.assertEqual(action, {"tool": "press_key", "key": "Escape"})
         self.assertEqual(loop.mode, Mode.START_MENU)
 
     def test_failed_replays_fall_back_to_parsed_candidates(self):
