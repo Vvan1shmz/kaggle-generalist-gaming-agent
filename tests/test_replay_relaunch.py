@@ -1,7 +1,8 @@
 """After a post-leave menu return the scene tracker keeps a valid reference while the secondary Escape response is detected.
 
-Only an explicit reload/relaunch may replay the remembered launch. Ordinary returns use Escape. Parameters (launch shift
-0.03-0.2, latency 1-6 ticks) are generic examples. Synthetic thumbnails through the decoder hook: no Pillow needed.
+Only an explicit hard relaunch (a dropped `relaunch`) may replay the remembered launch. Ordinary returns — including a
+dropped page-left `reload` — use Escape. Parameters (launch shift 0.03-0.2, latency 1-6 ticks) are generic examples.
+Synthetic thumbnails through the decoder hook: no Pillow needed.
 """
 
 import random

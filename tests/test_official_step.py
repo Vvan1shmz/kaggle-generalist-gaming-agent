@@ -215,15 +215,24 @@ class DroppedCodesTest(unittest.TestCase):
         run.agent.loop.memory.step.record({"tool": "skip"}, True)
         return run
 
-    def test_reload_and_relaunch_codes_return_to_the_menu_and_replay(self):
+    def test_reload_and_relaunch_codes_return_to_the_menu(self):
         for dropped in (RELOAD, RELAUNCH):
             run = self.in_game_run()
             self.assertEqual(run.agent.loop.memory.game.menu_exit_action, {"tool": "press_key", "key": "Space"})
             action = run.step(last_action=dropped)
             self.assertEqual(run.agent.loop.mode, Mode.START_MENU, dropped)
-            self.assertEqual((action.tool, action.params), ("press_key", {"key": "Space"}), dropped)
             self.assertEqual(len(run.agent.loop.memory.step.ticks), 1, "step memory reset, then this tick recorded")
             self.assertIsNotNone(run.agent.loop.memory.game.menu_exit_action, "game rules survive a reload")
+
+    def test_soft_page_reload_uses_escape_and_only_a_hard_relaunch_replays(self):
+        run = self.in_game_run()
+        action = run.step(last_action=RELOAD)
+        self.assertEqual((action.tool, action.params), ("press_key", {"key": "Escape"}), "a page-left reload is a post-leave return")
+        self.assertTrue(run.agent.loop._post_leave_escape_only)
+        run = self.in_game_run()
+        action = run.step(last_action=RELAUNCH)
+        self.assertEqual((action.tool, action.params), ("press_key", {"key": "Space"}), "a hard relaunch may replay")
+        self.assertFalse(run.agent.loop._post_leave_escape_only)
 
     def test_input_failed_and_release_failed_are_not_reloads(self):
         for dropped in (INPUT_FAILED, RELEASE_FAILED):

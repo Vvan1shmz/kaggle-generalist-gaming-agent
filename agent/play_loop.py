@@ -188,7 +188,12 @@ AUDIT_MAX_PRESSES = 32
 AUDIT_FORBIDDEN_KEYS = frozenset({"enter", "return", "numpadenter", "escape", "esc"})
 
 
+# Dropped-request codes that mean the game restarted (see `is_reload`). `reload` is the soft form: the page left (the
+# game reloaded itself, e.g. a death that restarts the run). `relaunch` is the hard form: the browser crashed and the
+# harness relaunched it. Both re-enter START_MENU; after a verified leave only the hard form may replay the remembered
+# launch (F28): a soft page-left reload is an ordinary post-leave menu return and uses Escape like every other one.
 RELOAD_CODES = ("reload", "relaunch")
+HARD_RELOAD_CODES = ("relaunch",)
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
@@ -209,24 +214,34 @@ def _remaining_s(info: Any) -> float | None:
     return number if number == number else None
 
 
-def _dropped_requests_reload(dropped: Any) -> bool:
-    """Official form: a list of {"tool", "code", "reason"}; only code reload/relaunch counts (input_failed does not).
-
-    The legacy form (a plain string, or a list of strings) is matched by substring as before.
+def _dropped_code_matches(dropped: Any, codes: tuple[str, ...]) -> bool:
+    """Whether a dropped-requests value carries one of the given codes. Official form: a list of {"tool", "code",
+    "reason"}; only the code decides (input_failed/release_failed do not match, reason text does not). The legacy form
+    (a plain string, or a list of strings) is matched by substring as before.
     """
     if not dropped:
         return False
     if isinstance(dropped, str):
-        return any(code in dropped for code in RELOAD_CODES)
+        return any(code in dropped for code in codes)
     if isinstance(dropped, (list, tuple)):
         for entry in dropped:
             if isinstance(entry, str):
-                if any(code in entry for code in RELOAD_CODES):
+                if any(code in entry for code in codes):
                     return True
-            elif _get(entry, "code") in RELOAD_CODES:
+            elif _get(entry, "code") in codes:
                 return True
         return False
-    return _get(dropped, "code") in RELOAD_CODES
+    return _get(dropped, "code") in codes
+
+
+def _dropped_requests_reload(dropped: Any) -> bool:
+    """Any dropped reload-ish code (soft page-left reload or hard browser relaunch): the menu must be re-entered."""
+    return _dropped_code_matches(dropped, RELOAD_CODES)
+
+
+def _dropped_hard_reload(dropped: Any) -> bool:
+    """Only the hard code (the browser crashed and the harness relaunched it): the one that may replay the launch."""
+    return _dropped_code_matches(dropped, HARD_RELOAD_CODES)
 
 
 @dataclass
@@ -394,10 +409,19 @@ class PlayLoop:
         return elapsed < self._last_elapsed or (elapsed == self._last_elapsed and not last_action)
 
     def is_reload(self, obs: Any) -> bool:
+        """The previous action was dropped because the game restarted (a page-left reload or a browser relaunch)."""
         last_action = _get(obs, "last_action")
         if not last_action:
             return False
         return _dropped_requests_reload(_get(last_action, "dropped"))
+
+    def is_hard_reload(self, obs: Any) -> bool:
+        """Only the hard form of `is_reload`: the browser crashed and the harness relaunched it. A hard reload is the
+        one post-leave re-entry that may replay the remembered launch action."""
+        last_action = _get(obs, "last_action")
+        if not last_action:
+            return False
+        return _dropped_hard_reload(_get(last_action, "dropped"))
 
     def was_refused(self, obs: Any) -> bool:
         """The harness refused the previous action (last_action["ok"] is False): it never ran, so nothing is judged."""
@@ -785,8 +809,10 @@ class PlayLoop:
         only a short pause is needed when that model is valid. Otherwise (a new game, a reload) continuity is broken and
         the menu is observed for the full idle phase before the first attempt.
 
-        `strong_reentry`: an explicit harness hard reload/relaunch may use the remembered launch action. Every other
-        post-leave entry uses a back action instead of the first-boot launch cycle.
+        `strong_reentry`: an explicit harness hard reload (a dropped `relaunch`: the browser crashed and the harness
+        relaunched it) may use the remembered launch action. Every other post-leave entry — including a dropped
+        `reload` (the page left: the game reloaded itself, e.g. a death that restarts the run) — uses a back action
+        instead of the first-boot launch cycle.
         """
         self._in_menu = True
         self.mode = Mode.START_MENU
@@ -1511,7 +1537,7 @@ class PlayLoop:
             self._explored_s = 0.0
         elif self.is_reload(obs):
             self.memory.on_death_or_reload()
-            self._enter_menu(strong_reentry=True)
+            self._enter_menu(strong_reentry=self.is_hard_reload(obs))
 
         self._now_s = elapsed
         self._since_input += 1

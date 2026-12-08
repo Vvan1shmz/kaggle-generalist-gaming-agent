@@ -8,9 +8,11 @@ from agent.perception import FRAME_CHANGE_THRESHOLD, MENU_EXIT_DIFF, frame_diffe
 from agent.play_loop import MENU_EXIT_CONFIRM_TICKS, PlayLoop
 
 SPACE = {"tool": "press_key", "key": "Space"}
+ESCAPE = {"tool": "press_key", "key": "Escape"}
 ENTER = {"tool": "press_key", "key": "Enter"}
 SKIP = {"tool": "skip"}
 RELOAD = {"tool": "skip", "dropped": "reload"}
+RELAUNCH = {"tool": "skip", "dropped": "relaunch"}
 
 BIG = 1.0
 JITTER = (FRAME_CHANGE_THRESHOLD + MENU_EXIT_DIFF) / 2  # changed, but below the menu-exit bar
@@ -146,26 +148,26 @@ class SustainedExitTest(unittest.TestCase):
 
 
 class ReplaySustainedTest(unittest.TestCase):
-    def test_replay_after_reload_also_needs_sustained_change(self):
+    def test_replay_after_hard_relaunch_also_needs_sustained_change(self):
         loop = in_game_loop()
-        self.assertEqual(loop.tick(obs(10.0, QUIET, last_action=RELOAD)), SPACE)
+        self.assertEqual(loop.tick(obs(10.0, QUIET, last_action=RELAUNCH)), SPACE)
         self.assertEqual(loop.tick(obs(10.2, BIG, last_action=SPACE)), SKIP)
         self.assertEqual(loop.mode, Mode.START_MENU)
         loop.tick(obs(10.4, BIG, last_action=SKIP))
         self.assertEqual(loop.mode, Mode.EXPLORE)
         self.assertEqual(loop.memory.game.menu_exit_action, SPACE)
 
-    def test_replay_blip_after_reload_stays_in_menu_and_counts_a_failure(self):
+    def test_replay_blip_after_hard_relaunch_stays_in_menu_and_counts_a_failure(self):
         loop = in_game_loop()
-        loop.tick(obs(10.0, QUIET, last_action=RELOAD))
+        loop.tick(obs(10.0, QUIET, last_action=RELAUNCH))
         loop.tick(obs(10.2, BIG, last_action=SPACE))
         action = loop.tick(obs(10.4, QUIET, last_action=SKIP))
         self.assertEqual(loop.mode, Mode.START_MENU)
         self.assertEqual(action, SPACE)
 
-    def test_repeated_cancelled_replays_fall_back_to_parsed_candidates(self):
+    def test_repeated_cancelled_hard_relaunch_replays_fall_back_to_parsed_candidates(self):
         loop = in_game_loop()
-        loop.tick(obs(10.0, QUIET, last_action=RELOAD))
+        loop.tick(obs(10.0, QUIET, last_action=RELAUNCH))
         t = 10.2
         for _ in range(2):
             loop.tick(obs(t, BIG, last_action=SPACE))
@@ -178,6 +180,13 @@ class ReplaySustainedTest(unittest.TestCase):
         loop = in_game_loop()
         loop.tick(obs(10.0, BIG, last_action=RELOAD))
         self.assertEqual(loop.mode, Mode.START_MENU)
+
+    def test_page_left_reload_uses_escape_after_a_verified_leave(self):
+        loop = in_game_loop()
+        self.assertEqual(loop.tick(obs(10.0, QUIET, last_action=RELOAD)), ESCAPE)
+        self.assertEqual(loop.mode, Mode.START_MENU)
+        self.assertEqual(loop.memory.game.menu_exit_action, SPACE)
+        self.assertTrue(loop._post_leave_escape_only)
 
     def test_reload_during_confirmation_discards_it(self):
         loop = new_loop()
