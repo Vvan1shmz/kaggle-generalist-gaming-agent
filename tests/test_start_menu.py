@@ -104,11 +104,12 @@ class ReplayTest(unittest.TestCase):
         loop.tick(obs(0.4, b"game2", last_action=SKIP))
         return loop
 
-    def test_reload_replays_recorded_action_immediately(self):
+    def test_page_left_reload_uses_escape_after_a_verified_leave(self):
         loop = self._in_game_loop()
         action = loop.tick(obs(10.0, b"title", last_action={"tool": "skip", "dropped": "reload"}))
-        self.assertEqual(action, SPACE)
+        self.assertEqual(action, {"tool": "press_key", "key": "Escape"})
         self.assertEqual(loop.mode, Mode.START_MENU)
+        self.assertEqual(loop.memory.game.menu_exit_action, SPACE)
 
     def test_relaunch_replays_and_returns_to_explore_on_change(self):
         loop = self._in_game_loop()
@@ -145,9 +146,9 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(action, {"tool": "press_key", "key": "Escape"})
         self.assertEqual(loop.mode, Mode.START_MENU)
 
-    def test_failed_replays_fall_back_to_parsed_candidates(self):
+    def test_failed_hard_relaunch_replays_fall_back_to_parsed_candidates(self):
         loop = self._in_game_loop()
-        loop.tick(obs(10.0, b"title", last_action={"tool": "skip", "dropped": "reload"}))
+        loop.tick(obs(10.0, b"title", last_action={"tool": "skip", "dropped": "relaunch"}))
         seen = [loop.tick(obs(10.2 + 0.2 * i, b"title", last_action=SPACE)) for i in range(4)]
         self.assertEqual(seen[0], SPACE)
         self.assertEqual(seen[1], ENTER)

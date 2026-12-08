@@ -52,7 +52,7 @@ class PostLeaveReentryGateTest(unittest.TestCase):
         self.assertEqual(len(sim.attempts()), 1, "the weak page did not replay Space/Enter/click launch candidates")
         self.assertTrue(sim.loop._has_left_start_menu)
 
-    def test_reload_keeps_the_gate_for_the_next_replay(self):
+    def test_reload_keeps_the_gate_and_uses_escape(self):
         sim = post_leave_scene()
         sim.run(35)
         self.assertTrue(sim.loop._has_left_start_menu)
@@ -60,6 +60,7 @@ class PostLeaveReentryGateTest(unittest.TestCase):
         sim.step()
         self.assertEqual(sim.loop.mode, Mode.START_MENU)
         self.assertTrue(sim.loop._has_left_start_menu, "a mid-episode reload must not forget the gate")
+        self.assertTrue(sim.loop._post_leave_escape_only, "a page-left reload is not a strong re-entry")
 
     def test_a_new_game_resets_the_gate_for_first_boot_launch(self):
         sim = post_leave_scene()

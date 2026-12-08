@@ -96,15 +96,63 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         sim.loop._cooldown_left = 0
         self.assertEqual(sim.loop._launch_action(), {"tool": "press_key", "key": "Escape"})
 
-    def test_hard_reload_keeps_remembered_relaunch(self):
+    def test_soft_page_left_reload_uses_escape(self):
+        sim = weak_reentry_scene()
+        sim.run(30)
+        self.assertTrue(sim.loop._has_left_start_menu)
+        sim.last = {"tool": "skip", "dropped": "reload"}
+        sim.step()
+        self.assertTrue(sim.loop._has_left_start_menu)
+        self.assertTrue(sim.loop._post_leave_escape_only, "a page-left reload is not strong re-entry evidence")
+        sim.loop._idle_left = 0
+        sim.loop._cooldown_left = 0
+        self.assertEqual(sim.loop._launch_action(), {"tool": "press_key", "key": "Escape"})
+
+    def test_soft_page_left_reload_never_emits_launch_candidates(self):
+        sim = weak_reentry_scene()
+        sim.run(30)
+        remembered = dict(sim.loop.memory.game.menu_exit_action)
+        sim.last = {"tool": "skip", "ok": True, "dropped": [{"tool": None, "code": "reload", "reason": "page left"}]}
+        sim.run(40)
+        actions = self.start_actions(sim, after=30)
+        self.assertTrue(actions)
+        self.assertTrue(all(action == {"tool": "press_key", "key": "Escape"} for action in actions))
+        self.assertNotIn(remembered, actions, "the remembered launch is not replayed after a page-left reload")
+        self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in actions))
+        self.assertFalse(any(action.get("tool") == "click" for action in actions))
+
+    def test_repeated_soft_reload_keeps_escape_restore_and_can_resume(self):
+        """A second soft reload while already Escape-only must not clobber restore_verified (Bugbot High)."""
+        sim = weak_reentry_scene()
+        sim.run(30)
+        self.assertTrue(sim.loop._verified_launch)
+        sim.last = {"tool": "skip", "dropped": "reload"}
+        sim.step()
+        self.assertTrue(sim.loop._in_menu)
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        self.assertTrue(sim.loop._post_leave_escape_restore_verified)
+        sim.last = {"tool": "skip", "ok": True, "dropped": [{"tool": None, "code": "reload", "reason": "page left"}]}
+        sim.step()
+        self.assertTrue(sim.loop._in_menu)
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        self.assertTrue(
+            sim.loop._post_leave_escape_restore_verified,
+            "repeated soft reload while already in menu must not clear restore_verified",
+        )
+        sim.loop._resume_from_escape()
+        self.assertFalse(sim.loop._in_menu, "Escape surface change must still be able to resume play")
+        self.assertTrue(sim.loop._verified_launch)
+        self.assertFalse(sim.loop._post_leave_escape_only)
+
+    def test_hard_relaunch_keeps_remembered_relaunch(self):
         sim = weak_reentry_scene()
         sim.run(30)
         remembered = dict(sim.loop.memory.game.menu_exit_action)
         self.assertEqual(remembered, {"tool": "press_key", "key": "Space"})
-        sim.last = {"tool": "skip", "dropped": "reload"}
+        sim.last = {"tool": "skip", "dropped": "relaunch"}
         sim.step()
         self.assertTrue(sim.loop._has_left_start_menu)
-        self.assertFalse(sim.loop._post_leave_escape_only, "explicit reload is strong re-entry evidence")
+        self.assertFalse(sim.loop._post_leave_escape_only, "a hard relaunch is strong re-entry evidence")
         sim.loop._idle_left = 0
         sim.loop._cooldown_left = 0
         self.assertEqual(sim.loop._launch_action(), remembered)
