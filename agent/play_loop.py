@@ -418,11 +418,11 @@ class PlayLoop:
 
     @property
     def _post_leave_escape_only(self) -> bool:
-        """The post-leave Escape-only state, derived live (the F30 belt): a verified leave happened and no hard
-        relaunch armed the current menu entry. Every reader (`_launch_action`, the menu-exit classification, the
-        Escape cooldown) sees the same live condition, so no menu-entry path can re-open the launch cycle by
-        forgetting a flag write: after a verified leave, START_MENU emits Escape or nothing unless a dropped
-        `relaunch` armed `_strong_reentry` for this entry."""
+        """The post-leave Escape-only state, derived live (the F30 belt): the menu was left — tentatively or verified
+        (the ban arms on the first leave, F31) — and no hard relaunch armed the current menu entry. Every reader
+        (`_launch_action`, the menu-exit classification, the Escape cooldown) sees the same live condition, so no
+        menu-entry path can re-open the launch cycle by forgetting a flag write: after the first leave, START_MENU
+        emits Escape or nothing unless a dropped `relaunch` armed `_strong_reentry` for this entry."""
         return self._in_menu and self._has_left_start_menu and not self._strong_reentry
 
     def is_new_game(self, obs: Any) -> bool:
@@ -932,6 +932,9 @@ class PlayLoop:
         if self._post_leave_escape_only and action.get("key") == BACK_KEY:
             self._resume_from_escape()
             return
+        # F31: the post-leave launch ban arms on the first leave from START_MENU — tentative or verified — so a
+        # reverted/unverified false-menu exit re-enters Escape-only instead of walking the launch plan again.
+        self._has_left_start_menu = True
         self._clear_confirmation()
         self._pending_launch = None
         self._attempt_age = None

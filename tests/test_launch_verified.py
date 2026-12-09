@@ -164,7 +164,8 @@ class VerifiedLaunchTest(unittest.TestCase):
                 self.assertNotIn("Space", sim.loop.memory.game.good_keys)
         self.assertIsNotNone(left)
 
-    def test_static_settings_like_page_is_unverified_and_the_next_candidate_follows(self):
+    def test_static_settings_like_page_is_unverified_and_reentry_is_escape_only(self):
+        """F31: the first leave arms the ban — an unverified settings-like page re-enters Escape-only, not the plan."""
         rng = random.Random(4)
 
         def static_page(i, r, menu, shift):
@@ -180,10 +181,12 @@ class VerifiedLaunchTest(unittest.TestCase):
         self.assertTrue(back, "re-entered START_MENU")
         self.assertIn("Space", game.bad_keys, "the unverified candidate is recorded as a failed launch")
         self.assertIsNone(game.menu_exit_action)
+        self.assertTrue(loop._has_left_start_menu, "the first leave arms the ban, verified or not")
         later = [sim.actions[i] for i in sim.attempts() if i >= back[0]]
         self.assertTrue(later)
-        self.assertEqual(later[0], ENTER, "the remaining candidates go on in order")
-        self.assertNotIn(SPACE, later[:4], "the failed candidate is not retried while others remain")
+        self.assertEqual(later[0], ESCAPE, "after the first leave the re-entry is Escape-only")
+        self.assertTrue(all(a == ESCAPE for a in later), "no candidate plan walk after the first leave")
+        self.assertNotIn(SPACE, later)
 
     def test_click_that_opens_a_static_page_is_recorded_by_its_label(self):
         rng = random.Random(5)
