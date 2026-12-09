@@ -1003,7 +1003,18 @@ class PlayLoop:
         """The loop is in START_MENU but the screen is far from the menu it verified and alive: the game is running (the
         launch was lost to a menu look-alike frame). Declare the launch again, tentatively, from the menu baseline."""
         self._tracker.reclaim_baseline()
-        self._confirm_action = dict(self.memory.game.menu_exit_action or self._last_attempt or {})
+        action = dict(self.memory.game.menu_exit_action or self._last_attempt or {})
+        # F31 Bugbot High: after a never-verified / reverted leave, Escape-only re-entry snapshots
+        # `_post_leave_escape_restore_verified` as False. Attributing rescue to BACK_KEY would re-enter
+        # `_resume_from_escape` and stay in START_MENU forever. Rescue already saw far+alive gameplay, so
+        # leave without the Escape attribution (empty action → ordinary tentative leave).
+        if (
+            action.get("key") == BACK_KEY
+            and self._post_leave_escape_only
+            and not self._post_leave_escape_restore_verified
+        ):
+            action = {}
+        self._confirm_action = action
         self._confirm_is_replay = False
         self._leave_menu()
 

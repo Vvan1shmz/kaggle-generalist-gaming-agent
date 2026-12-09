@@ -277,6 +277,49 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in actions))
         self.assertFalse(any(action.get("tool") == "click" for action in actions))
 
+    def test_escape_attributed_rescue_after_reverted_leave_still_leaves_start_menu(self):
+        """F31 Bugbot High: arming on a tentative leave snapshots restore_verified=False on re-entry.
+
+        Escape surface-change still stays in START_MENU (same as withdrawal secondary-page policy; cutting menus
+        must not flood inputs). But when rescue sees far+alive gameplay under a look-alike and would attribute
+        BACK_KEY, it must leave without re-entering the `_resume_from_escape` stay — otherwise the episode traps.
+        """
+        sim = false_menu_scene()
+        sim.run(60)
+        loop = sim.loop
+        self.assertTrue(loop._has_left_start_menu)
+        self.assertTrue(loop._post_leave_escape_only)
+        self.assertFalse(loop._post_leave_escape_restore_verified)
+        self.assertFalse(loop._unresponsive_page)
+        # Escape surface-change path still stays (not a permanent trap by itself — rescue is the exit).
+        loop._confirm_action = {"tool": "press_key", "key": "Escape"}
+        loop._leave_menu()
+        self.assertTrue(loop._in_menu, "Escape surface-change without restore_verified stays in START_MENU")
+
+        sim = false_menu_scene()
+        sim.run(60)
+        loop = sim.loop
+        loop._last_attempt = {"tool": "press_key", "key": "Escape"}
+        loop._rescue_launch()
+        self.assertFalse(loop._in_menu, "Escape-attributed rescue must leave when restore_verified is False")
+        self.assertIsNotNone(loop._tentative)
+
+    def test_withdrawal_escape_still_stays_in_start_menu(self):
+        """A proven withdrawal keeps the stay-in-menu Escape resume: secondary pages are not play."""
+        sim = weak_reentry_scene()
+        sim.run(30)
+        self.assertIsNotNone(sim.loop._audit)
+        sim.loop._withdraw_launch()
+        self.assertTrue(sim.loop._unresponsive_page)
+        self.assertTrue(sim.loop._post_leave_escape_only)
+        self.assertFalse(sim.loop._post_leave_escape_restore_verified)
+        sim.loop._confirm_action = {"tool": "press_key", "key": "Escape"}
+        sim.loop._leave_menu()
+        self.assertTrue(sim.loop._in_menu, "withdrawal Escape advancing a secondary page stays in START_MENU")
+        self.assertEqual(sim.loop.mode, Mode.START_MENU)
+        # Withdrawal blocks rescue; even a forced call must not open LaunchPlan via Escape attribution.
+        self.assertTrue(sim.loop._rescue_blocked)
+
     def test_hard_relaunch_keeps_remembered_relaunch(self):
         sim = weak_reentry_scene()
         sim.run(30)
