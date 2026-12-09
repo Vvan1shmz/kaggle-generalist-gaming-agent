@@ -185,7 +185,12 @@ class VerifiedLaunchTest(unittest.TestCase):
         later = [sim.actions[i] for i in sim.attempts() if i >= back[0]]
         self.assertTrue(later)
         self.assertEqual(later[0], ESCAPE, "after the first leave the re-entry is Escape-only")
-        self.assertTrue(all(a == ESCAPE for a in later), "no candidate plan walk after the first leave")
+        for a in later:
+            self.assertFalse(a.get("key") in ("Space", "Enter"), a)
+            if a.get("tool") == "click":
+                self.assertNotEqual(
+                    (round(a.get("x", 0) / 1599, 2), round(a.get("y", 0) / 899, 2)), (0.5, 0.5), "never the centre click"
+                )
         self.assertNotIn(SPACE, later)
 
     def test_click_that_opens_a_static_page_is_recorded_by_its_label(self):

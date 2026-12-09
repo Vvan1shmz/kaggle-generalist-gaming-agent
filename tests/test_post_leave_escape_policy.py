@@ -5,8 +5,22 @@ from __future__ import annotations
 import random
 import unittest
 
-from agent.play_loop import Mode
+from agent.explore import EDGE_CLICK_RATIOS
+from agent.play_loop import ESCAPE_STUCK_AFTER, Mode
 from tests.synthetic import Sim, flat, living_game, noisy, offset
+
+ESCAPE = {"tool": "press_key", "key": "Escape"}
+
+
+def is_escape_or_edge_click(action):
+    """F32: the post-leave menu may emit Escape or the generic edge/button clicks — never the launch candidates."""
+    if action == ESCAPE:
+        return True
+    if action.get("tool") != "click":
+        return False
+    rx = round(action.get("x", 0) / 1599, 2)
+    ry = round(action.get("y", 0) / 899, 2)
+    return (rx, ry) in EDGE_CLICK_RATIOS and (rx, ry) != (0.5, 0.5)
 
 
 def weak_reentry_scene(seed=5):
@@ -261,9 +275,9 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         self.assertIsNone(sim.loop.memory.game.menu_exit_action, "the false exit never verified")
         actions = self.start_actions(sim, after=sim.attempts()[0] + 1)
         self.assertTrue(actions)
-        self.assertTrue(all(action == {"tool": "press_key", "key": "Escape"} for action in actions))
+        self.assertTrue(all(is_escape_or_edge_click(action) for action in actions))
+        self.assertTrue(all(action == ESCAPE for action in actions[:ESCAPE_STUCK_AFTER]), actions[:6])
         self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in actions))
-        self.assertFalse(any(action.get("tool") == "click" for action in actions))
 
     def test_an_unverified_launch_is_escape_only_afterwards(self):
         """A launch that left for a static page and never verified re-enters Escape-only, not the plan walk."""
@@ -273,9 +287,65 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         self.assertIsNone(sim.loop.memory.game.menu_exit_action, "the static page never verified")
         actions = self.start_actions(sim, after=sim.attempts()[0] + 1)
         self.assertTrue(actions)
-        self.assertTrue(all(action == {"tool": "press_key", "key": "Escape"} for action in actions))
+        self.assertTrue(all(is_escape_or_edge_click(action) for action in actions))
+        self.assertTrue(all(action == ESCAPE for action in actions[:ESCAPE_STUCK_AFTER]), actions[:6])
         self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in actions))
-        self.assertFalse(any(action.get("tool") == "click" for action in actions))
+
+    def test_sticky_escape_escalates_to_generic_back_clicks_and_returns_to_escape(self):
+        """F32: after ESCAPE_STUCK_AFTER failed Escapes the loop rotates the generic edge/button clicks, bounded by the
+        burst cap, and gives Escape another turn after a full rotation. Never the launch candidates."""
+        sim = weak_reentry_scene()
+        sim.run(30)
+        loop = sim.loop
+        loop._enter_menu(adopt_page=True)
+        loop._idle_left = 0
+        loop._cooldown_left = 0
+        loop._post_leave_escape_failures = ESCAPE_STUCK_AFTER
+        clicks = [loop._launch_action() for _ in range(4)]
+        self.assertEqual([c["tool"] for c in clicks], ["click"] * 4)
+        for c in clicks:
+            rx, ry = round(c["x"] / 1599, 2), round(c["y"] / 899, 2)
+            self.assertIn((rx, ry), EDGE_CLICK_RATIOS)
+            self.assertNotEqual((rx, ry), (0.5, 0.5), "never the centre click")
+        self.assertEqual(loop._post_leave_escape_failures, 0, "a full rotation gives Escape another turn")
+        self.assertEqual(loop._launch_action(), ESCAPE)
+
+    def test_escalation_click_recovers_play_from_a_sticky_game_over_page(self):
+        """The cavebots v16 shape: a false leave to a game-over page that ignores Escape; the bottom-centre button
+        (first generic back click) restarts the game and play resumes — without Space/Enter/centre clicks."""
+        rng = random.Random(13)
+        menu = flat(40)
+        page = offset(menu, 0.06)
+
+        def scene(i, sim):
+            first = sim.first_input()
+            if first is None or i < first + 2:
+                return noisy(menu, 0.002, rng)
+            button = next(
+                (
+                    t
+                    for t, a in enumerate(sim.actions)
+                    if a.get("tool") == "click" and round(a.get("y", 0) / 899, 2) == 0.9 and sim.modes[t] == "start_menu"
+                ),
+                None,
+            )
+            if button is not None and i >= button + 2:
+                return living_game(i, rng, base=menu, shift=0.05)
+            return noisy(page, 0.0, rng)
+
+        sim = Sim(scene)
+        sim.run(240)
+        loop = sim.loop
+        self.assertIsNotNone(loop.memory.game.menu_exit_action, "the escalation click recovered play")
+        self.assertEqual(loop.memory.game.menu_exit_action["tool"], "click")
+        rx, ry = round(loop.memory.game.menu_exit_action["x"] / 1599, 2), round(loop.memory.game.menu_exit_action["y"] / 899, 2)
+        self.assertIn((rx, ry), EDGE_CLICK_RATIOS)
+        menu_actions = self.start_actions(sim)
+        self.assertTrue(all(is_escape_or_edge_click(action) for action in menu_actions))
+        self.assertTrue(all(action == ESCAPE for action in menu_actions[:ESCAPE_STUCK_AFTER]), menu_actions[:6])
+        self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in menu_actions))
+        self.assertFalse(sim.loop._in_menu, "play resumed")
+        self.assertNotEqual(sim.modes[-1], "start_menu")
 
     def test_escape_attributed_rescue_after_reverted_leave_still_leaves_start_menu(self):
         """F31 Bugbot High: arming on a tentative leave snapshots restore_verified=False on re-entry.
