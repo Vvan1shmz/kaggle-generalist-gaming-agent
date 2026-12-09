@@ -379,7 +379,15 @@ class CarouselStillWithdrawnTest(unittest.TestCase):
         self.assertIsNotNone(first_leave)
         later = [sim.actions[i] for i in sim.attempts() if i >= first_leave]
         self.assertTrue(later)
-        self.assertTrue(all(a == {"tool": "press_key", "key": "Escape"} for a in later))
+        # F32: Escape first, then the generic edge/button clicks — never the launch candidates.
+        for a in later:
+            if a == {"tool": "press_key", "key": "Escape"}:
+                continue
+            self.assertEqual(a.get("tool"), "click", a)
+            self.assertNotEqual(
+                (round(a.get("x", 0) / 1599, 2), round(a.get("y", 0) / 899, 2)), (0.5, 0.5), "never the centre click"
+            )
+            self.assertFalse(a.get("key") in ("Space", "Enter"), a)
 
     def test_a_carousel_is_withdrawn_only_after_two_failed_rounds(self):
         # Post-F31 the audit can only judge a post-verification carousel on its STUCK/cooldown quiet windows, which

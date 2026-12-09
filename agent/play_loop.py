@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 from .actions import SKIP, Action, should_skip, validate_action
 from .audit import FAIL, PASS, PASS_MARGIN, ControlRound
 from .explore import (
+    EDGE_CLICK_RATIOS,
     MAX_DEATH_CAUSES,
     PROBE,
     ExplorePlan,
@@ -24,7 +25,16 @@ from .explore import (
     build_stuck_attempts,
     parse_control_probe_items,
 )
-from .launch import BACK_KEY, IDLE_MAX_TICKS, SETTLE_TICKS, LaunchPlan, LaunchPolicy, launch_label, ordered_launch_candidates
+from .launch import (
+    BACK_KEY,
+    IDLE_MAX_TICKS,
+    SETTLE_TICKS,
+    LaunchPlan,
+    LaunchPolicy,
+    click_at_ratio,
+    launch_label,
+    ordered_launch_candidates,
+)
 from .memory import Memory
 from .modes import Mode, ModeSignals, decide_mode
 from .perception import (
@@ -98,6 +108,11 @@ RETURN_CONFIRM_TICKS = 3
 # unchanged; this gate prevents a slightly different secondary page from restarting the full launch cycle.
 POST_LEAVE_MENU_DISTANCE = 2 * JITTER_FLOOR
 POST_LEAVE_ESCAPE_COOLDOWN_TICKS = 10
+# ESCAPE_STUCK_AFTER: after this many consecutive failed Escape attempts in the post-leave Escape-only state the loop
+# escalates to the generic edge/button click spots (explore.EDGE_CLICK_RATIOS: bottom, right, left, top centre), one per
+# attempt window and bounded by the existing burst caps, then gives Escape another turn after a full rotation. The
+# LaunchPlan (Space/Enter/centre clicks) stays banned; a hard relaunch stays the only way to re-open it (F32).
+ESCAPE_STUCK_AFTER = 3
 # RESCUE_TICKS: a scene that stays far from the verified menu baseline for this many ticks (a confirm window plus an attempt's
 # settle window) and shows activity above the menu's own is re-declared as a launch even though nothing we sent explains it.
 RESCUE_TICKS = MENU_EXIT_CONFIRM_TICKS + SETTLE_TICKS
@@ -349,6 +364,8 @@ class PlayLoop:
         self._verified_launch = False
         self._has_left_start_menu = False
         self._strong_reentry = False
+        self._post_leave_escape_failures = 0
+        self._post_leave_click_index = 0
         self._post_leave_escape_cooldown = 0
         self._post_leave_escape_restore_verified = False
         self._static_returns = 0
@@ -796,6 +813,18 @@ class PlayLoop:
         if self._post_leave_escape_only:
             if self._post_leave_escape_cooldown > 0:
                 return dict(SKIP)
+            if self._post_leave_escape_failures >= ESCAPE_STUCK_AFTER:
+                # The sticky false menu ignores Escape: escalate to the generic edge/button spots, bounded like every
+                # other blind-click burst. Never the centre click, never Space/Enter.
+                if self._burst_clicks >= self._policy.max_clicks_per_burst:
+                    self._start_cooldown()
+                    return dict(SKIP)
+                rx, ry = EDGE_CLICK_RATIOS[self._post_leave_click_index]
+                self._post_leave_click_index = (self._post_leave_click_index + 1) % len(EDGE_CLICK_RATIOS)
+                if self._post_leave_click_index == 0:
+                    self._post_leave_escape_failures = 0  # a full rotation: give Escape another turn
+                self._next_is_replay = False
+                return click_at_ratio(rx, ry, self._width, self._height)
             self._next_is_replay = False
             return {"tool": "press_key", "key": BACK_KEY}
         learned = self.memory.game.menu_exit_action
@@ -849,6 +878,8 @@ class PlayLoop:
         self._in_menu = True
         self.mode = Mode.START_MENU
         self._strong_reentry = bool(strong_reentry)
+        self._post_leave_escape_failures = 0
+        self._post_leave_click_index = 0
         if strong_reentry:
             self._post_leave_escape_cooldown = 0
         self._pending_launch = None
@@ -940,6 +971,8 @@ class PlayLoop:
         self._attempt_age = None
         self._in_menu = False
         self._strong_reentry = False
+        self._post_leave_escape_failures = 0
+        self._post_leave_click_index = 0
         self._replay_failures = 0
         untried = [p for p in self._probes if p.label not in self._explore_judged]
         self._explore_plan = ExplorePlan(untried)
@@ -975,6 +1008,8 @@ class PlayLoop:
         self._clear_confirmation()
         self._pending_launch = None
         self._attempt_age = None
+        self._post_leave_escape_failures = 0
+        self._post_leave_click_index = 0
         if not self._post_leave_escape_restore_verified:
             self._in_menu = True
             self.mode = Mode.START_MENU
@@ -1527,6 +1562,9 @@ class PlayLoop:
                 if reading.streak > 0 or reading.elevated or reading.in_progress:
                     return
             self._fail_attempt(was_replay)
+            if self._post_leave_escape_only and (pending or self._last_attempt or {}).get("key") == BACK_KEY:
+                # F32: a failed Escape in the post-leave Escape-only state counts towards the sticky-menu escalation.
+                self._post_leave_escape_failures += 1
             self._pending_launch = None
             self._attempt_age = None
 
