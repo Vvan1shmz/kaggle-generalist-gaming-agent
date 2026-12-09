@@ -418,11 +418,11 @@ class PlayLoop:
 
     @property
     def _post_leave_escape_only(self) -> bool:
-        """The post-leave Escape-only state, derived live (the F30 belt): a verified leave happened and no hard
-        relaunch armed the current menu entry. Every reader (`_launch_action`, the menu-exit classification, the
-        Escape cooldown) sees the same live condition, so no menu-entry path can re-open the launch cycle by
-        forgetting a flag write: after a verified leave, START_MENU emits Escape or nothing unless a dropped
-        `relaunch` armed `_strong_reentry` for this entry."""
+        """The post-leave Escape-only state, derived live (the F30 belt): the menu was left — tentatively or verified
+        (the ban arms on the first leave, F31) — and no hard relaunch armed the current menu entry. Every reader
+        (`_launch_action`, the menu-exit classification, the Escape cooldown) sees the same live condition, so no
+        menu-entry path can re-open the launch cycle by forgetting a flag write: after the first leave, START_MENU
+        emits Escape or nothing unless a dropped `relaunch` armed `_strong_reentry` for this entry."""
         return self._in_menu and self._has_left_start_menu and not self._strong_reentry
 
     def is_new_game(self, obs: Any) -> bool:
@@ -932,6 +932,9 @@ class PlayLoop:
         if self._post_leave_escape_only and action.get("key") == BACK_KEY:
             self._resume_from_escape()
             return
+        # F31: the post-leave launch ban arms on the first leave from START_MENU — tentative or verified — so a
+        # reverted/unverified false-menu exit re-enters Escape-only instead of walking the launch plan again.
+        self._has_left_start_menu = True
         self._clear_confirmation()
         self._pending_launch = None
         self._attempt_age = None
@@ -1000,7 +1003,18 @@ class PlayLoop:
         """The loop is in START_MENU but the screen is far from the menu it verified and alive: the game is running (the
         launch was lost to a menu look-alike frame). Declare the launch again, tentatively, from the menu baseline."""
         self._tracker.reclaim_baseline()
-        self._confirm_action = dict(self.memory.game.menu_exit_action or self._last_attempt or {})
+        action = dict(self.memory.game.menu_exit_action or self._last_attempt or {})
+        # F31 Bugbot High: after a never-verified / reverted leave, Escape-only re-entry snapshots
+        # `_post_leave_escape_restore_verified` as False. Attributing rescue to BACK_KEY would re-enter
+        # `_resume_from_escape` and stay in START_MENU forever. Rescue already saw far+alive gameplay, so
+        # leave without the Escape attribution (empty action → ordinary tentative leave).
+        if (
+            action.get("key") == BACK_KEY
+            and self._post_leave_escape_only
+            and not self._post_leave_escape_restore_verified
+        ):
+            action = {}
+        self._confirm_action = action
         self._confirm_is_replay = False
         self._leave_menu()
 

@@ -17,9 +17,46 @@ from agent import play_loop
 from agent.audit import FAIL, PASS, VOID, ControlRound
 from agent.explore import Probe
 from agent.play_loop import Mode
-from tests.synthetic import H, W, Sim, noisy, pattern, rect
+from tests.synthetic import H, W, Sim, living_game, noisy, pattern, rect
 from tests.test_animated_menu import textured
 from tests.test_block_menu_and_audit import block_cells, block_menu
+
+TICKS = 600
+
+
+def block_menu_after_launch(seed, share, period, images=None, settle_ticks=20):
+    """A verified launch on a turn-based board, then the screen becomes the self-animating block menu (unresponsive).
+
+    F31 arms the post-leave ban on the first leave, so a carousel that never verifies a launch is Escape-only and the
+    control audit can never run on it pre-verification. The audit scenario is therefore reached the real-world way:
+    a static turn-based board verifies the launch via control hits (and keeps the audit's quiet-tick sample honest —
+    a constantly-moving living phase would trip the near-constant-motion keep rule), then the self-moving block
+    appears while the launch is still provisional. Its static gaps (period ticks) exceed STUCK_AFTER_S, so the loop's
+    STUCK pauses give the audit its quiet ticks.
+    """
+    game = TurnBasedGame(seed, latency=1)
+    rng = random.Random(seed + 1000)
+    base = textured(seed + 500)
+    cells = block_cells(share)
+    switched = []
+
+    def scene(i, sim):
+        if not switched and sim.loop._verified_launch:
+            switched.append(i)
+        if not switched:
+            return game.scene(i, sim)
+        grid = noisy(base, 0.002, rng)
+        t = i - switched[0] - settle_ticks
+        if t < 0:
+            return grid
+        step = t // period if images is None else (t // period) % images
+        image = pattern(seed * 100 + step)
+        for c in cells:
+            grid[c] = image[c]
+        return grid
+
+    return Sim(scene, controls="Press Space to start. Arrow keys move.")
+
 
 TICKS = 600
 FORBIDDEN_KEYS = {"Enter", "Escape"}
@@ -331,10 +368,25 @@ class CarouselStillWithdrawnTest(unittest.TestCase):
             record["max_presses"] = max(record["max_presses"], loop._audit_presses)
         return record
 
+    def test_a_carousel_that_never_verifies_is_escape_only_under_the_f31_arm(self):
+        """The first leave arms the post-leave ban even though it reverts: no candidate plan walk, no audit, Escape only."""
+        sim = block_menu(1, 0.3, 15)
+        sim.run(300)
+        loop = sim.loop
+        self.assertTrue(loop._has_left_start_menu, "the reverted first leave still arms the ban")
+        self.assertIsNone(loop.memory.game.menu_exit_action)
+        first_leave = next((i for i, m in enumerate(sim.modes) if m != "start_menu"), None)
+        self.assertIsNotNone(first_leave)
+        later = [sim.actions[i] for i in sim.attempts() if i >= first_leave]
+        self.assertTrue(later)
+        self.assertTrue(all(a == {"tool": "press_key", "key": "Escape"} for a in later))
+
     def test_a_carousel_is_withdrawn_only_after_two_failed_rounds(self):
-        for share, period, seed in ((0.2, 12, 1), (0.1, 12, 3), (0.3, 15, 1), (0.1, 6, 1)):
+        # Post-F31 the audit can only judge a post-verification carousel on its STUCK/cooldown quiet windows, which
+        # need the static gaps between block swaps to exceed STUCK_AFTER_S (3 s): periods of 20 ticks (4 s gaps).
+        for share, period, seed in ((0.2, 20, 1), (0.1, 20, 3), (0.3, 20, 1), (0.3, 24, 1)):
             with self.subTest(share=share, period=period):
-                sim = block_menu(seed, share, period)
+                sim = block_menu_after_launch(seed, share, period)
                 record = self.run_menu(sim)
                 self.assertGreaterEqual(record["withdrawn"], 1)
                 self.assertTrue(all(f >= play_loop.AUDIT_FAILED_ROUNDS for f in record["fails"]), record["fails"])
@@ -342,9 +394,9 @@ class CarouselStillWithdrawnTest(unittest.TestCase):
 
     def test_the_audit_never_presses_menu_keys_or_more_than_its_cap(self):
         for kind in ("new", "eight"):
-            for share, period in ((0.1, 6), (0.1, 12), (0.3, 20)):
+            for share, period in ((0.1, 20), (0.3, 20), (0.2, 24)):
                 with self.subTest(kind=kind, share=share, period=period):
-                    sim = block_menu(3, share, period, images=8 if kind == "eight" else None)
+                    sim = block_menu_after_launch(3, share, period, images=8 if kind == "eight" else None)
                     record = self.run_menu(sim)
                     self.assertLessEqual(record["max_presses"], play_loop.AUDIT_MAX_PRESSES)
                     for action in record["presses"]:
@@ -480,9 +532,9 @@ class IndependentRoundsTest(unittest.TestCase):
     """Two trials are two measurements: the second has its own lead press and starts after a fresh quiet gap."""
 
     def test_the_second_failed_round_starts_after_a_gap_with_its_own_lead(self):
-        for share, period, seed in ((0.2, 12, 1), (0.1, 12, 3), (0.3, 15, 1)):
+        for share, period, seed in ((0.2, 20, 1), (0.1, 20, 3), (0.3, 20, 1)):
             with self.subTest(share=share, period=period):
-                sim = block_menu(seed, share, period)
+                sim = block_menu_after_launch(seed, share, period)
                 loop = sim.loop
                 events = []
                 start, finish = loop._start_round, loop._finish_round
