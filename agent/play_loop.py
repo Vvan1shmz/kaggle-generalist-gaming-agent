@@ -47,7 +47,7 @@ from .perception import (
 )
 from .protocol_adapter import normalize_tools, viewport_from
 from .review import ReviewLedger
-from .scene import CADENCE_K, CELL_FLOOR, JITTER_FLOOR, LATE_EFFECT_TICKS, MAX_LEVEL, SceneReading, SceneTracker
+from .scene import BLOCK_SHARE, CADENCE_K, CELL_FLOOR, JITTER_FLOOR, LATE_EFFECT_TICKS, MAX_LEVEL, SceneReading, SceneTracker
 from .score import ScorePolicy
 
 DEFAULT_WIDTH = 1600
@@ -113,6 +113,17 @@ POST_LEAVE_ESCAPE_COOLDOWN_TICKS = 10
 # attempt window and bounded by the existing burst caps, then gives Escape another turn after a full rotation. The
 # LaunchPlan (Space/Enter/centre clicks) stays banned; a hard relaunch stays the only way to re-open it (F32).
 ESCAPE_STUCK_AFTER = 3
+# Soft withdrawal (F33): once every EDGE_CLICK_RATIOS spot of an escalation has been sent and resolved without leaving
+# START_MENU (Escape failed ESCAPE_STUCK_AFTER times, then the whole edge rotation failed too), the screen is no longer
+# treated as a menu: the loop resumes explore/score play from it without recording a launch, without condemning any key and
+# without replaying anything. The same frame cannot flip the loop straight back to START_MENU (no near-baseline return and
+# no static-return fallback) until the screen has moved away from the menu baseline for RETURN_CONFIRM_TICKS ticks. The
+# LaunchPlan (Space/Enter/centre clicks) stays banned in START_MENU; a hard relaunch stays the only exception.
+# The withdrawal is soft in two more ways: it never fires on a screen already known to move by itself (the scene tracker
+# saw the menu cut by itself recently or during this menu episode, or the audit withdrew a launch because the page moved
+# without the controls): such a page stays a menu as before. And the resumed play is time-boxed by one exhausted
+# stuck-ladder round on the withdrawn frame: a screen that answers nothing re-enters START_MENU (post-leave, Escape first)
+# instead of being played forever.
 # RESCUE_TICKS: a scene that stays far from the verified menu baseline for this many ticks (a confirm window plus an attempt's
 # settle window) and shows activity above the menu's own is re-declared as a launch even though nothing we sent explains it.
 RESCUE_TICKS = MENU_EXIT_CONFIRM_TICKS + SETTLE_TICKS
@@ -366,6 +377,13 @@ class PlayLoop:
         self._strong_reentry = False
         self._post_leave_escape_failures = 0
         self._post_leave_click_index = 0
+        self._post_leave_edge_clicks = 0
+        self._next_is_edge = False
+        self._pending_is_edge = False
+        self._false_menu_withdrawn = False
+        self._withdrawn_play = False
+        self._withdrawn_return_due = False
+        self._post_leave_menu_cut = False
         self._post_leave_escape_cooldown = 0
         self._post_leave_escape_restore_verified = False
         self._static_returns = 0
@@ -531,6 +549,8 @@ class PlayLoop:
         if thumb is None:
             self._reading = None
             self._idle_left = 0
+        if self._false_menu_withdrawn and self._reading is not None and self._reading.far_streak >= RETURN_CONFIRM_TICKS:
+            self._false_menu_withdrawn = False  # the screen left the withdrawn menu look: ordinary return detection again
         changed = difference > 0.0 and difference >= FRAME_CHANGE_THRESHOLD
         returned = (
             self._verified_launch
@@ -539,6 +559,7 @@ class PlayLoop:
             and self._reading is not None
             and self._reading.near_streak >= RETURN_CONFIRM_TICKS
             and (not self._has_left_start_menu or self._reading.distance <= POST_LEAVE_MENU_DISTANCE)
+            and not self._false_menu_withdrawn
         )
         return Perception(
             frame_changed=changed,
@@ -599,7 +620,9 @@ class PlayLoop:
             return dict(SKIP)
         game = self.memory.game
         action, probe = self._score.next_action(
-            game.good_keys, game.bad_keys, blind_ok=self._verified_launch and self._tentative is None
+            game.good_keys,
+            game.bad_keys,
+            blind_ok=(self._verified_launch or self._withdrawn_play) and self._tentative is None,
         )
         if action is None:
             return dict(SKIP)
@@ -760,13 +783,17 @@ class PlayLoop:
         screen that never moved is treated as a return to the menu (bounded by MAX_STATIC_RETURNS per game). A dense,
         spatially coherent game surface far from the menu baseline (a static maze, map or board) may suppress that fallback
         for at most MAX_COHERENT_SURFACE_EXEMPTIONS rounds per game; after that the original static-return route runs.
+        Play resumed by a soft false-menu withdrawal (F33) is time-boxed by the same round: a whole ladder without effect
+        while the withdrawn frame is still latched (or the play never verified) re-enters START_MENU, post-leave again.
         """
         if self._tentative is not None:
             self._unverified_launch()
             return
         reading = self._reading
         surface = reading is not None and reading.coherent_surface and reading.far_streak >= RETURN_CONFIRM_TICKS
-        if self._verified_launch and self._last_thumb is not None and self._static_returns < MAX_STATIC_RETURNS:
+        if self._withdrawn_play and (self._false_menu_withdrawn or not self._verified_launch):
+            self._withdrawn_return_due = True
+        elif self._verified_launch and self._last_thumb is not None and self._static_returns < MAX_STATIC_RETURNS:
             exempt = surface and self._coherent_surface_exemptions < MAX_COHERENT_SURFACE_EXEMPTIONS
             if exempt:
                 self._coherent_surface_exemptions += 1
@@ -808,6 +835,7 @@ class PlayLoop:
         Candidates a verification found unverified (`_failed_labels`) are skipped; when every candidate failed the list is
         reopened after a cooldown. A burst of attempts (and of blind clicks) is bounded, then the loop waits (cooldown).
         """
+        self._next_is_edge = False
         if self._cooldown_left > 0 or self._idle_left > 0:
             return dict(SKIP)
         if self._post_leave_escape_only:
@@ -824,6 +852,7 @@ class PlayLoop:
                 if self._post_leave_click_index == 0:
                     self._post_leave_escape_failures = 0  # a full rotation: give Escape another turn
                 self._next_is_replay = False
+                self._next_is_edge = True
                 return click_at_ratio(rx, ry, self._width, self._height)
             self._next_is_replay = False
             return {"tool": "press_key", "key": BACK_KEY}
@@ -880,9 +909,15 @@ class PlayLoop:
         self._strong_reentry = bool(strong_reentry)
         self._post_leave_escape_failures = 0
         self._post_leave_click_index = 0
+        self._post_leave_edge_clicks = 0
+        self._false_menu_withdrawn = False
+        self._withdrawn_play = False
+        self._withdrawn_return_due = False
+        self._post_leave_menu_cut = False
         if strong_reentry:
             self._post_leave_escape_cooldown = 0
         self._pending_launch = None
+        self._pending_is_edge = False
         self._attempt_age = None
         self._replay_failures = 0
         self._baseline_pending = True
@@ -968,11 +1003,16 @@ class PlayLoop:
         self._has_left_start_menu = True
         self._clear_confirmation()
         self._pending_launch = None
+        self._pending_is_edge = False
         self._attempt_age = None
         self._in_menu = False
         self._strong_reentry = False
         self._post_leave_escape_failures = 0
         self._post_leave_click_index = 0
+        self._post_leave_edge_clicks = 0
+        self._false_menu_withdrawn = False
+        self._withdrawn_play = False
+        self._withdrawn_return_due = False
         self._replay_failures = 0
         untried = [p for p in self._probes if p.label not in self._explore_judged]
         self._explore_plan = ExplorePlan(untried)
@@ -1007,15 +1047,66 @@ class PlayLoop:
         """
         self._clear_confirmation()
         self._pending_launch = None
+        self._pending_is_edge = False
         self._attempt_age = None
         self._post_leave_escape_failures = 0
         self._post_leave_click_index = 0
+        self._post_leave_edge_clicks = 0
         if not self._post_leave_escape_restore_verified:
             self._in_menu = True
             self.mode = Mode.START_MENU
             self._strong_reentry = False
             self._idle_left = 0
             return
+        self._resume_play()
+
+    def _soft_withdraw_due(self) -> bool:
+        """F33: the escalation sent every edge/button spot and each resolved without leaving START_MENU (nothing pending,
+        nothing confirming): the menu classification itself is what failed. Never on a screen known to move by itself."""
+        block_masked = (
+            self._last_thumb is not None
+            and self._tracker.activity_cells >= BLOCK_SHARE * len(self._last_thumb)
+        )
+        return (
+            self._post_leave_escape_only
+            and self._post_leave_edge_clicks >= len(EDGE_CLICK_RATIOS)
+            and self._pending_launch is None
+            and self._confirm_action is None
+            and self._tentative is None
+            and not self._unresponsive_page
+            and self._tracker.cut_period is None
+            and not self._post_leave_menu_cut
+            and not block_masked
+        )
+
+    def _soft_withdraw_false_menu(self) -> None:
+        """F33: withdraw the false-menu classification and resume explore/score play on the current screen.
+
+        Soft: nothing is recorded as a launch (no `menu_exit_action`, no verification), no key or spot is condemned
+        (`bad_keys` / `_failed_labels` untouched) and nothing is replayed. The launch state the menu entry interrupted is
+        restored as `_resume_from_escape` restores it (verified or not). `_false_menu_withdrawn` keeps the same frame from
+        flipping the loop straight back to START_MENU until the screen moves away from the menu baseline; `_withdrawn_play`
+        time-boxes the play by one exhausted stuck-ladder round on that frame. A later menu entry is post-leave again and
+        starts with Escape; the Space/Enter/centre LaunchPlan stays banned.
+        """
+        self._clear_confirmation()
+        self._pending_launch = None
+        self._pending_is_edge = False
+        self._attempt_age = None
+        self._post_leave_escape_failures = 0
+        self._post_leave_click_index = 0
+        self._post_leave_edge_clicks = 0
+        self._idle_left = 0
+        self._cooldown_left = 0
+        self._burst_attempts = 0
+        self._burst_clicks = 0
+        self._stalled_s = 0.0
+        self._resume_play()
+        self._false_menu_withdrawn = True
+        self._withdrawn_play = True
+
+    def _resume_play(self) -> None:
+        """Leave START_MENU for play without recording a launch, restoring the verification the menu entry interrupted."""
         self._in_menu = False
         self._verified_launch = self._post_leave_escape_restore_verified
         self._strong_reentry = False
@@ -1499,9 +1590,12 @@ class PlayLoop:
         """
         pending, was_replay = self._pending_launch, self._pending_is_replay
         if refused and pending is not None:
+            if self._pending_is_edge and self._post_leave_edge_clicks > 0:
+                self._post_leave_edge_clicks -= 1
             if not was_replay and self._launch_plan is not None and self._in_menu and self._confirm_action is None:
                 self._launch_plan.advance()
             self._pending_launch = None
+            self._pending_is_edge = False
             self._attempt_age = None
             pending = None
         if not self._in_menu:
@@ -1655,6 +1749,11 @@ class PlayLoop:
             self._enter_menu(continuous=True)
             perception.scene_changed = True
         self._update_menu_state(perception, refused)
+        reading = self._reading
+        if self._post_leave_escape_only and reading is not None and (reading.cut or reading.cut_start):
+            self._post_leave_menu_cut = True  # F33: this menu episode cut (a block or the whole screen): not a sticky page
+        if self._soft_withdraw_due():
+            self._soft_withdraw_false_menu()
         perception.in_menu = self._in_menu
         self._verify_tentative(perception)
         self._audit_step(perception)
@@ -1663,6 +1762,12 @@ class PlayLoop:
         if self._static_return_due:
             self._static_return_due = False
             self._static_returns += 1
+            self.memory.on_death_or_reload()
+            self._enter_menu(continuous=True)
+            perception.scene_changed = True
+        if self._withdrawn_return_due:
+            # F33: the withdrawn frame answered no control for a whole ladder round: it is a menu again (post-leave).
+            self._withdrawn_return_due = False
             self.memory.on_death_or_reload()
             self._enter_menu(continuous=True)
             perception.scene_changed = True
@@ -1695,8 +1800,10 @@ class PlayLoop:
             self._since_busy = 0
             self._last_input_labels = self._input_labels(action)
         if self.mode == Mode.START_MENU and action.get("tool") != "skip":
+            is_edge = bool(self._next_is_edge and self._post_leave_escape_only and action.get("tool") == "click")
             self._pending_launch = dict(action)
             self._pending_is_replay = self._next_is_replay
+            self._pending_is_edge = is_edge
             self._last_attempt = dict(action)
             self._last_attempt_replay = self._next_is_replay
             self._attempt_age = 0
@@ -1704,6 +1811,8 @@ class PlayLoop:
             self._burst_attempts += 1
             if action.get("tool") == "click":
                 self._burst_clicks += 1
+                if is_edge:
+                    self._post_leave_edge_clicks += 1  # F33: an escalation spot actually went out
             if self._post_leave_escape_only and action.get("key") == BACK_KEY:
                 self._post_leave_escape_cooldown = POST_LEAVE_ESCAPE_COOLDOWN_TICKS
         if self._in_menu and self._idle_left > 0:

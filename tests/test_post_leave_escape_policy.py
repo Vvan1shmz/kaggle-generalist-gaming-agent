@@ -6,7 +6,7 @@ import random
 import unittest
 
 from agent.explore import EDGE_CLICK_RATIOS
-from agent.play_loop import ESCAPE_STUCK_AFTER, Mode
+from agent.play_loop import ESCAPE_STUCK_AFTER, RETURN_CONFIRM_TICKS, Mode
 from tests.synthetic import Sim, flat, living_game, noisy, offset
 
 ESCAPE = {"tool": "press_key", "key": "Escape"}
@@ -37,6 +37,31 @@ def weak_reentry_scene(seed=5):
         return living_game(i, rng, base=menu, shift=0.05)
 
     return Sim(scene)
+
+
+def sticky_menu_after_game_scene(seed=21):
+    """A verified game that falls back to a menu-looking page which ignores Escape and every edge/button spot."""
+    rng = random.Random(seed)
+    menu = flat(40)
+
+    def scene(i, sim):
+        first = sim.first_input()
+        if first is None or i < first + 2:
+            return noisy(menu, 0.002, rng)
+        if i < first + 40:
+            return living_game(i, rng, base=menu, shift=0.05)
+        return noisy(menu, 0.002, rng)
+
+    return Sim(scene)
+
+
+def is_launch_plan_action(action):
+    """The banned first-boot LaunchPlan inputs: Space, Enter, or the centre click."""
+    if action.get("key") in ("Space", "Enter"):
+        return True
+    if action.get("tool") != "click":
+        return False
+    return (round(action.get("x", 0) / 1599, 2), round(action.get("y", 0) / 899, 2)) == (0.5, 0.5)
 
 
 def false_menu_scene(seed=11):
@@ -346,6 +371,189 @@ class PostLeaveEscapePolicyTest(unittest.TestCase):
         self.assertFalse(any(action.get("key") in ("Space", "Enter") for action in menu_actions))
         self.assertFalse(sim.loop._in_menu, "play resumed")
         self.assertNotEqual(sim.modes[-1], "start_menu")
+
+    def withdrawal_tick(self, sim, after):
+        """The first tick after `after` whose mode is no longer START_MENU (the soft withdrawal), or None."""
+        return next((i for i in range(after + 1, len(sim.modes)) if sim.modes[i] != Mode.START_MENU.value), None)
+
+    def edge_rotation(self, sim, after, before=None):
+        """Ticks of the START_MENU edge clicks after `after` (and before `before`)."""
+        end = len(sim.actions) if before is None else before
+        return [i for i in sim.attempts() if after < i < end and sim.actions[i].get("tool") == "click"]
+
+    def full_ladder_round_in(self, sim, start, end):
+        """Whether STUCK sent every generic edge spot (the last stage of a ladder round) between start and end."""
+        spots = {
+            (round(sim.actions[i]["x"] / 1599, 2), round(sim.actions[i]["y"] / 899, 2))
+            for i in range(start, end)
+            if sim.modes[i] == Mode.STUCK.value and sim.actions[i].get("tool") == "click"
+        }
+        return set(EDGE_CLICK_RATIOS) <= spots
+
+    def test_a_failed_full_edge_rotation_soft_withdraws_the_false_menu_and_resumes_play(self):
+        """F33: Escape fails ESCAPE_STUCK_AFTER times, the whole EDGE_CLICK_RATIOS rotation fails too: the false-menu
+        classification is withdrawn and explore/score play resumes on that screen — no launch recorded, no LaunchPlan."""
+        sim = static_page_scene()
+        sim.run(260)
+        loop = sim.loop
+        reentry = sim.first_mode_tick(Mode.START_MENU.value, after=sim.attempts()[0] + 1)
+        self.assertIsNotNone(reentry, "the unverified leave re-entered START_MENU")
+        clicks = self.edge_rotation(sim, reentry)
+        self.assertGreaterEqual(len(clicks), len(EDGE_CLICK_RATIOS))
+        rotation = clicks[: len(EDGE_CLICK_RATIOS)]
+        spots = [(round(sim.actions[i]["x"] / 1599, 2), round(sim.actions[i]["y"] / 899, 2)) for i in rotation]
+        self.assertEqual(spots, list(EDGE_CLICK_RATIOS), "one full rotation, in order")
+        withdrawn = self.withdrawal_tick(sim, rotation[-1])
+        self.assertIsNotNone(withdrawn, "the failed rotation withdrew the false menu")
+        self.assertIn(sim.modes[withdrawn], (Mode.EXPLORE.value, Mode.SCORE.value))
+        menu_actions = [sim.actions[i] for i in sim.attempts() if reentry <= i < withdrawn]
+        self.assertEqual(menu_actions[:ESCAPE_STUCK_AFTER], [ESCAPE] * ESCAPE_STUCK_AFTER)
+        self.assertEqual(len(menu_actions), ESCAPE_STUCK_AFTER + len(EDGE_CLICK_RATIOS), menu_actions)
+        self.assertTrue(all(is_escape_or_edge_click(action) for action in menu_actions))
+        self.assertFalse(any(is_launch_plan_action(a) for a in self.start_actions(sim, after=sim.attempts()[0] + 1)))
+        back = sim.first_mode_tick(Mode.START_MENU.value, after=withdrawn)
+        end = len(sim.modes) if back is None else back
+        play = [sim.actions[i] for i in range(withdrawn, end) if sim.actions[i]["tool"] != "skip"]
+        self.assertTrue(play, "explore/score/stuck actions resumed")
+        self.assertIsNone(loop.memory.game.menu_exit_action, "a soft withdrawal records no launch")
+        self.assertFalse(loop._verified_launch, "an unverified leave stays unverified")
+        for rx, ry in EDGE_CLICK_RATIOS:
+            self.assertNotIn(f"click@{rx:.2f},{ry:.2f}", loop._failed_labels, "soft: no spot is condemned")
+
+    def test_withdrawn_play_on_a_dead_screen_is_time_boxed_by_one_ladder_round(self):
+        """A screen that answers nothing is not played forever: after one exhausted stuck-ladder round the loop is back
+        in START_MENU, post-leave again (Escape first, never the LaunchPlan), and the cycle repeats."""
+        sim = static_page_scene()
+        sim.run(500)
+        reentry = sim.first_mode_tick(Mode.START_MENU.value, after=sim.attempts()[0] + 1)
+        rotation = self.edge_rotation(sim, reentry)[: len(EDGE_CLICK_RATIOS)]
+        withdrawn = self.withdrawal_tick(sim, rotation[-1])
+        back = sim.first_mode_tick(Mode.START_MENU.value, after=withdrawn)
+        self.assertIsNotNone(back, "the dead screen is a menu again after the time box")
+        self.assertTrue(self.full_ladder_round_in(sim, withdrawn, back), "play lasted a whole ladder round")
+        later = [sim.actions[i] for i in sim.attempts() if i >= back]
+        self.assertEqual(later[:ESCAPE_STUCK_AFTER], [ESCAPE] * ESCAPE_STUCK_AFTER)
+        self.assertFalse(any(is_launch_plan_action(a) for a in later))
+        self.assertIn("start_menu", sim.modes[-200:])
+        self.assertIn("stuck", sim.modes[-200:])
+
+    def test_soft_withdrawal_after_a_verified_game_does_not_bounce_back_to_the_menu(self):
+        """A verified game falls back onto a sticky menu-looking page: after the failed rotation the verified launch is
+        restored and the same frame cannot flip the loop straight back to START_MENU (no Escape/click ping-pong): play
+        lasts at least a whole stuck-ladder round."""
+        sim = sticky_menu_after_game_scene()
+        loop = sim.loop
+        remembered = {"tool": "press_key", "key": "Space"}
+        for _ in range(500):
+            sim.step()
+            if loop._false_menu_withdrawn:
+                break
+        self.assertTrue(loop._false_menu_withdrawn)
+        withdrawn = len(sim.actions) - 1
+        self.assertFalse(loop._in_menu)
+        self.assertTrue(loop._verified_launch, "the interrupted verified launch is restored")
+        self.assertEqual(loop.memory.game.menu_exit_action, remembered, "nothing new is recorded")
+        sim.run(300)
+        back = sim.first_mode_tick(Mode.START_MENU.value, after=withdrawn)
+        end = len(sim.modes) if back is None else back
+        self.assertGreater(end - withdrawn, 3 * RETURN_CONFIRM_TICKS, "no immediate bounce")
+        self.assertTrue(any(sim.actions[i]["tool"] != "skip" for i in range(withdrawn, end)))
+        if back is not None:
+            self.assertTrue(self.full_ladder_round_in(sim, withdrawn, back), "only the ladder time box ends the play")
+        self.assertEqual(loop.memory.game.menu_exit_action, remembered)
+        menu_actions = self.start_actions(sim, after=sim.attempts()[0] + 1)
+        self.assertNotIn(remembered, menu_actions, "the remembered launch is not replayed")
+        self.assertFalse(any(is_launch_plan_action(a) for a in menu_actions))
+
+    def test_soft_withdrawal_never_fires_on_a_screen_known_to_move_by_itself(self):
+        """An audit-proven self-moving page or a menu that recently cut by itself stays a menu (F4/F5 contract)."""
+        sim = weak_reentry_scene()
+        sim.run(30)
+        loop = sim.loop
+        loop._enter_menu(adopt_page=True)
+        loop._post_leave_edge_clicks = len(EDGE_CLICK_RATIOS)
+        self.assertTrue(loop._soft_withdraw_due())
+        loop._unresponsive_page = True
+        self.assertFalse(loop._soft_withdraw_due(), "an audit-proven self-moving page")
+        loop._unresponsive_page = False
+        loop._tracker._note_busy(loop._tracker.tick - 8, cut=True)
+        loop._tracker._note_busy(loop._tracker.tick - 2, cut=True)
+        self.assertIsNotNone(loop._tracker.cut_period)
+        self.assertFalse(loop._soft_withdraw_due(), "a menu that cuts by itself")
+
+    def test_soft_withdrawal_latch_releases_once_the_screen_moves_away(self):
+        """The latch only covers the withdrawn frame: once the screen leaves the menu look, a later genuine return to it
+        re-enters START_MENU — post-leave again, so Escape first, never the LaunchPlan."""
+        rng = random.Random(23)
+        menu = flat(40)
+        phase = {"game_from": None, "menu_from": None}
+
+        def scene(i, sim):
+            first = sim.first_input()
+            if first is None or i < first + 2:
+                return noisy(menu, 0.002, rng)
+            if phase["menu_from"] is not None and i >= phase["menu_from"]:
+                return noisy(menu, 0.002, rng)
+            if phase["game_from"] is not None and i >= phase["game_from"]:
+                return living_game(i, rng, base=menu, shift=0.05)
+            if i < first + 40:
+                return living_game(i, rng, base=menu, shift=0.05)
+            return noisy(menu, 0.002, rng)
+
+        sim = Sim(scene)
+        loop = sim.loop
+        for _ in range(500):
+            sim.step()
+            if loop._false_menu_withdrawn:
+                break
+        self.assertTrue(loop._false_menu_withdrawn, "the sticky page was withdrawn")
+        self.assertFalse(loop._in_menu)
+        phase["game_from"] = len(sim.actions)
+        sim.run(15)
+        self.assertFalse(loop._false_menu_withdrawn, "the screen moved away: the latch is released")
+        self.assertFalse(loop._in_menu)
+        phase["menu_from"] = len(sim.actions)
+        sim.run(60)
+        back = sim.first_mode_tick(Mode.START_MENU.value, after=phase["menu_from"])
+        self.assertIsNotNone(back, "a genuine later return to the menu is detected again")
+        later = [sim.actions[i] for i in sim.attempts() if i >= back]
+        self.assertTrue(later)
+        self.assertEqual(later[0], ESCAPE, "post-leave: Escape first")
+        self.assertFalse(any(is_launch_plan_action(a) for a in later))
+
+    def test_soft_withdrawal_waits_for_the_last_click_and_never_overrides_a_hard_relaunch(self):
+        """Only a resolved full rotation withdraws: not while the last spot's window is open, not before all spots went
+        out, and never on a hard-relaunch entry (which may replay the remembered launch)."""
+        sim = weak_reentry_scene()
+        sim.run(30)
+        loop = sim.loop
+        loop._enter_menu(adopt_page=True)
+        self.assertTrue(loop._post_leave_escape_only)
+        loop._post_leave_edge_clicks = len(EDGE_CLICK_RATIOS) - 1
+        self.assertFalse(loop._soft_withdraw_due(), "the rotation is not complete")
+        loop._post_leave_edge_clicks = len(EDGE_CLICK_RATIOS)
+        loop._pending_launch = {"tool": "click", "x": 800, "y": 90}
+        self.assertFalse(loop._soft_withdraw_due(), "the last spot is still being judged")
+        loop._pending_launch = None
+        loop._confirm_action = {"tool": "click", "x": 800, "y": 90}
+        self.assertFalse(loop._soft_withdraw_due(), "the last spot is confirming an exit")
+        loop._confirm_action = None
+        self.assertTrue(loop._soft_withdraw_due())
+        loop._strong_reentry = True
+        self.assertFalse(loop._soft_withdraw_due(), "a hard relaunch entry is not Escape-only")
+        loop._strong_reentry = False
+        loop._enter_menu(continuous=True)
+        self.assertEqual(loop._post_leave_edge_clicks, 0, "every menu entry starts a fresh escalation")
+        self.assertFalse(loop._soft_withdraw_due())
+
+    def test_soft_withdrawal_trajectory_ignores_game_ids(self):
+        outcomes = []
+        for game_id in ("opaque-a", "opaque-b"):
+            sim = static_page_scene()
+            sim.info["game_id"] = game_id
+            sim.run(260)
+            outcomes.append((sim.actions, sim.modes, sim.loop._in_menu))
+        self.assertEqual(outcomes[0], outcomes[1])
 
     def test_escape_attributed_rescue_after_reverted_leave_still_leaves_start_menu(self):
         """F31 Bugbot High: arming on a tentative leave snapshots restore_verified=False on re-entry.
